@@ -3,6 +3,8 @@
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -94,9 +96,87 @@ class TestMainOutput:
         data = json.loads(out)
         assert data["api_key"] == "supersecretapikey123"
 
+    @pytest.mark.parametrize(
+        ("key_from_env", "salt_from_env"),
+        [(True, True), (True, False), (False, True), (False, False)],
+        ids=["env-env", "env-arg", "arg-env", "arg-arg"],
+    )
+    def test_key_and_salt_from_env_or_args(
+        self, capsys, monkeypatch, key_from_env, salt_from_env
+    ):
+        argv = ["verify_auth.py", "--json", "--show-secrets"]
+        monkeypatch.delenv("MCP_API_KEY", raising=False)
+        monkeypatch.delenv("MD5_SALT", raising=False)
+        if key_from_env:
+            monkeypatch.setenv("MCP_API_KEY", "supersecretapikey123")
+        else:
+            argv += ["--api-key", "supersecretapikey123"]
+        if salt_from_env:
+            monkeypatch.setenv("MD5_SALT", "pepper")
+        else:
+            argv += ["--md5-salt", "pepper"]
+        monkeypatch.setattr(sys, "argv", argv)
+        verify_auth.main()
+        data = json.loads(capsys.readouterr().out)
+        assert (
+            data["api_key_hash"]
+            == hashlib.sha256(b"peppersupersecretapikey123").hexdigest()
+        )
+
     def test_missing_key_exits_nonzero(self, capsys, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["verify_auth.py"])
         monkeypatch.delenv("MCP_API_KEY", raising=False)
         with pytest.raises(SystemExit) as exc:
             verify_auth.main()
         assert exc.value.code == 1
+
+
+GET_MCP_URL = Path(__file__).parent.parent / "scripts" / "get_mcp_url.sh"
+
+
+def _run_get_mcp_url(tmp_path, args, **env):
+    return subprocess.run(
+        ["sh", str(GET_MCP_URL), *args],
+        check=False,
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", ""), **env},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+class TestGetMcpUrlScript:
+    @pytest.mark.parametrize(
+        ("salt", "args", "base"),
+        [
+            ("pepper", ["example.com"], "https://example.com"),
+            ("", ["example.com"], "https://example.com"),
+            ("pepper", ["--no-https", "localhost:8080"], "http://localhost:8080"),
+        ],
+        ids=["salted", "unsalted", "http"],
+    )
+    def test_prints_only_the_server_url(self, tmp_path, salt, args, base):
+        key = "supersecretapikey123"
+        result = _run_get_mcp_url(tmp_path, args, MCP_API_KEY=key, MD5_SALT=salt)
+        assert result.returncode == 0, result.stderr
+        expected_hash = hashlib.sha256(f"{salt}{key}".encode()).hexdigest()
+        assert result.stdout == f"{base}/app/{key}/{expected_hash}/mcp\n"
+        assert f"{base}/app/health" in result.stderr
+        # The key appears only inside the URL, never on its own line or in stderr.
+        assert key not in result.stderr
+
+    @pytest.mark.parametrize(
+        ("args", "env"),
+        [
+            (["example.com"], {}),
+            (["supersecretapikey123", "example.com"], {}),
+        ],
+        ids=["no-key-in-env", "key-as-argument"],
+    )
+    def test_refuses_without_key_in_env(self, tmp_path, args, env):
+        result = _run_get_mcp_url(tmp_path, args, **env)
+        assert result.returncode != 0
+        assert result.stdout == ""
+        assert "MCP_API_KEY" in result.stderr
+        assert "supersecretapikey123" not in result.stderr

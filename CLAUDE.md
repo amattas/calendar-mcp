@@ -10,7 +10,7 @@ This is a **Model Context Protocol (MCP) server** for calendar management. The s
 - **iCalendar**: Fetches and parses .ics calendar feeds (Google Calendar, Outlook, etc.)
 
 **Deployment:**
-- **HTTP mode** (`server_remote.py`): HTTP API with dual-factor authentication
+- **HTTP mode** (`server_remote.py`): HTTP API with path-secret authentication
 
 ## Quick Reference
 
@@ -46,9 +46,10 @@ The server loads from `.env` and `.env.local` (`.env.local` takes precedence).
 - `DEBUG` - Enable debug logging (default: false)
 
 **HTTP Mode:**
-- `MCP_API_KEY` - API key for authentication (strongly recommended)
-- `HOST` - Bind address (default: "0.0.0.0")
-- `PORT` - Listen port (default: 80)
+- `MCP_API_KEY` - API key for authentication; required unless HOST is loopback (ASCII `[A-Za-z0-9_-]`)
+- `MD5_SALT` - Salt for the SHA-256 path hash (historical name, no MD5)
+- `HOST` - Bind address (default: "0.0.0.0"; keyless start refused unless loopback)
+- `PORT` - Listen port (default: 8080)
 
 **Cache (optional):**
 - `DATABASE_URL` - PostgreSQL URL; the `cache_entries` table is created on first use
@@ -62,8 +63,10 @@ The server loads from `.env` and `.env.local` (`.env.local` takes precedence).
 
 **HTTP mode:**
 ```bash
-MCP_API_KEY=test-key python server_remote.py
+MCP_API_KEY="<MCP_API_KEY>" python -m src.server_remote   # authenticated, binds 0.0.0.0:8080
+HOST=127.0.0.1 python -m src.server_remote                # keyless: loopback only
 ```
+There is no module-level ASGI `app`: `uvicorn src.server_remote:app` fails by design.
 
 ### Testing
 
@@ -104,7 +107,7 @@ All tests avoid real HTTP requests or live API tokens.
 ### Authentication (server_remote.py)
 
 When `MCP_API_KEY` is set:
-- **Dual-factor path**: `/app/{api_key}/{api_key_hash}/endpoint`
+- **Path secret**: `/app/{api_key}/{api_key_hash}/endpoint` (the hash is derived from the key, not a second factor)
 - **Hash calculation**:
   - With salt: `hashlib.sha256(f"{MD5_SALT}{api_key}".encode()).hexdigest()`
   - Without salt: `hashlib.sha256(api_key.encode()).hexdigest()`
@@ -112,12 +115,17 @@ When `MCP_API_KEY` is set:
   - MCP: `/app/{key}/{hash}/mcp` (authenticated)
   - Health: `/app/health` (public, no auth)
 - **Anti-brute-force protection**:
-  - Invalid auth paths trigger 30-second delay before 404
-  - Failed attempts logged with source IP
+  - Invalid auth paths trigger 30-second delay before 404 (`TARPIT_SECONDS`; tests replace `_sleep`)
+  - Failed attempts logged with source IP (never the path)
   - Health check exempt from delays
 - Use `scripts/verify_auth.py` to calculate correct URLs
-- Security headers added automatically
-- Access logs disabled to prevent key leakage
+- Security headers added automatically; `redirect_slashes=False` (no Location header with the secret)
+- Access logs disabled; key, hash, feed URLs/tokens and the DB password redacted from records created through `logging` (`src/log_redaction.py`; not `extra` fields, partial values, or secrets under 8 chars)
+- Feed URLs are logged as `safe_url()` (`scheme://host[:port]`) only; never log a feed URL, the feed config, or `{e}` from a fetch
+- Without a key: loopback HOST only (`normalize_host` applied exactly once: whitespace, case and one enclosing bracket pair; whitespace-only = unset; `::ffff:127.0.0.1`, `::1%lo0`, `[[::1]]` refused), `HostOriginGuardMiddleware(mode="strict")` around the whole app, lazy init inside the mount; otherwise exit 1
+- `python -m src.server` is stdio only (`mcp.run(transport="stdio")`)
+- Services initialize lazily inside the authenticated mount (a wrong guess never triggers it)
+- `create_app()` / `run()` are the only entry points; tests in `tests/test_server_remote.py`
 
 ### Caching Strategy
 
@@ -231,11 +239,11 @@ DEBUG=true
 
 ## Security Notes
 
-1. **API Keys**: Never log full keys (truncate to 8 chars)
-2. **MD5 Salt**: `MD5_SALT` environment variable adds extra security layer to hash
+1. **API Keys**: Never log the key or hash, not even a prefix (log records are redacted as a backstop)
+2. **MD5 Salt**: `MD5_SALT` is prepended to the key before SHA-256 hashing (historical name)
 3. **Feed URLs**: May contain auth tokens, never expose
 4. **Access Logs**: Disabled in HTTP mode to prevent key leakage
-5. **Anti-Brute-Force**: 30-second delay on failed auth attempts (server_remote.py:157-162)
+5. **Anti-Brute-Force**: 30-second delay on failed auth attempts (`not_found_handler` in server_remote.py)
 6. **Input Validation**: Validate all user inputs
 7. **Error Messages**: Don't expose internal paths
 8. **Rate Limiting**: Consider IP-based limiting at reverse proxy level
@@ -250,7 +258,7 @@ if service:
     print(f"Feeds: {len(service.feeds)}")
 
 # Enable debug logging
-DEBUG=true python server.py
+DEBUG=true python -m src.server
 
 # Test calendar parsing
 from icalendar import Calendar

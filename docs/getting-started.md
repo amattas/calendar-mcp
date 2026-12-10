@@ -16,7 +16,8 @@ docker-compose up --build
 After the container is running, you can calculate your MCP endpoint URLs:
 
 ```bash
-python scripts/verify_auth.py --api-key YOUR_KEY --domain localhost:8080 --no-https
+# MCP_API_KEY and MD5_SALT in the environment, not on the command line
+python scripts/verify_auth.py --domain localhost:8080 --no-https
 ```
 
 Key endpoints:
@@ -48,7 +49,9 @@ Key endpoints:
 4. Run the MCP server (stdio transport):
 
    ```bash
-   python src/server.py
+   python -m src.server
    ```
 
-For HTTP mode, use `src/server_remote.py` instead and configure `MCP_API_KEY`, `HOST`, and `PORT`.
+For HTTP mode, run `python -m src.server_remote` instead and configure `MCP_API_KEY`, `HOST`, and
+`PORT`. Without `MCP_API_KEY` it starts only on a loopback `HOST` such as `127.0.0.1` (see
+[Configuration](configuration.md#http-mode)).

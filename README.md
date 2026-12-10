@@ -15,7 +15,7 @@ A Model Context Protocol (MCP) server for iCalendar feed management and event qu
 - **Automatic Refresh**: Configurable refresh intervals for feed updates
 - **Timezone Support**: Proper timezone normalization and handling
 - **Caching**: Optional PostgreSQL-backed (or in-memory) response cache
-- **HTTP API**: Remote access via HTTP with dual-factor authentication
+- **HTTP API**: Remote access via HTTP with path-secret authentication
 
 ## Quick Start
 
@@ -31,8 +31,8 @@ cp .env.example .env.local
 # 2. Run with Docker Compose
 docker-compose up --build
 
-# 3. Calculate your endpoint URLs
-python scripts/verify_auth.py --api-key YOUR_KEY --domain localhost:8080 --no-https
+# 3. Calculate your endpoint URLs (MCP_API_KEY and MD5_SALT in the environment)
+python scripts/verify_auth.py --domain localhost:8080 --no-https
 
 # 4. Access endpoints
 # Health (public): http://localhost:8080/app/health
@@ -52,10 +52,10 @@ python scripts/verify_auth.py --api-key YOUR_KEY --domain localhost:8080 --no-ht
 - `DEBUG` - Enable debug logging (default: `false`)
 
 **HTTP Mode:**
-- `MCP_API_KEY` - API key for authentication (strongly recommended)
-- `MD5_SALT` - Salt for MD5 hash (optional, recommended for enhanced security)
+- `MCP_API_KEY` - API key for path authentication; required unless `HOST` is a loopback address (see [Authentication](#authentication))
+- `MD5_SALT` - Salt prepended to the key before SHA-256 hashing (optional, recommended; the name is historical, no MD5 is involved)
 - `HOST` - Bind address (default: `0.0.0.0`)
-- `PORT` - Listen port (default: `80`)
+- `PORT` - Listen port (default: `8080`)
 
 **Cache (Optional):**
 - `DATABASE_URL` - PostgreSQL URL for the response cache (e.g. `postgresql://user:pw@host:5432/calendar_mcp?sslmode=require`). Unset: no cache
@@ -101,41 +101,48 @@ python scripts/verify_auth.py --api-key YOUR_KEY --domain localhost:8080 --no-ht
 docker-compose up --build
 ```
 
-**Entry point:** `server_remote.py`
+**Entry point:** `python -m src.server_remote`
 **Port:** 8080
-**Authentication:** Dual-factor path (API key + MD5 hash)
+**Authentication:** Path secret (API key + SHA-256 hash derived from it)
 
 ## Authentication
 
-The server uses **dual-factor path authentication** requiring both the API key and its MD5 hash:
+The server uses **path-secret authentication**: the MCP endpoint path contains the API key and a SHA-256 hash derived from it. The hash is not a second factor; anyone who has the key and the salt can compute it, so the URL as a whole is the secret:
 
 ```
-https://your-domain.com/app/{API_KEY}/{API_KEY_HASH}/mcp
+https://your-domain.com/app/<MCP_API_KEY>/<API_KEY_HASH>/mcp
 ```
 
-The hash is calculated as `MD5(MD5_SALT + API_KEY)` when salt is configured, or `MD5(API_KEY)` in legacy mode.
+The hash is the hex SHA-256 of `MD5_SALT` followed by the key (`SHA-256(MD5_SALT + MCP_API_KEY)`), or of the key alone when no salt is set. `MD5_SALT` is a historical name; no MD5 is involved.
+
+Only `python -m src.server_remote` (the Docker image's command) applies the key, hash and bind checks. `python -m src.server` serves stdio only, whatever `FASTMCP_TRANSPORT` says. Serving `src.server:mcp` over HTTP any other way (for example `uvicorn --factory src.server:mcp.http_app`) bypasses every check and is unauthenticated; do not deploy it.
+
+**Key format:** ASCII letters, digits, `-` and `_` only, with at least one letter or digit; anything else (including non-ASCII letters or a trailing newline) stops the server at startup, and the error never repeats the key. A key under 8 characters is accepted with a warning but is not redacted from logs (masking so short a string would mangle ordinary log text). Use at least 32 random characters, e.g. `openssl rand -hex 32` (`openssl rand -base64` output is rejected: it contains `+`, `/` and `=`).
+
+**No key:** with `MCP_API_KEY` unset or empty the server is unauthenticated at `/mcp` and starts only if `HOST` is a loopback address (`localhost`, `127.0.0.0/8`, `::1`; surrounding whitespace, case and one pair of enclosing brackets are ignored, so `LOCALHOST`, `[::1]` and `[localhost]` work; a `HOST` that is empty or only whitespace counts as unset, i.e. the default `0.0.0.0`); it then answers every request, `/app/health` and 404s included, with 421 if its `Host` header (port aside) is not `127.0.0.1`, `localhost`, `::1` or the bound address, and 403 if it has an `Origin` header that is neither a loopback origin nor the request's own origin (DNS-rebinding protection; FastMCP's `HostOriginGuardMiddleware` in strict mode around the whole app). Any other `HOST`, including the default `0.0.0.0`, makes it exit with status 1 and a message saying to set `MCP_API_KEY` or `HOST=127.0.0.1`. So do IPv4-mapped addresses (`::ffff:127.0.0.1`), zone-scoped ones (`::1%lo0`), doubled brackets (`[[::1]]`), shorthand such as `127.1`, and a `HOST`/`PORT` that cannot be bound (for example a 127.x address the OS has not configured, a port in use on any address the name resolves to, or an invalid host name).
 
 ### Generating Endpoint URLs
 
 **Python script (recommended):**
 ```bash
-python scripts/verify_auth.py --api-key YOUR_KEY --domain your-domain.com
+# MCP_API_KEY and MD5_SALT exported from your secret manager, never as arguments
+python scripts/verify_auth.py --domain your-domain.com
 ```
 
-**Bash script:**
+`--api-key`/`--md5-salt` still work but put the secrets in `ps` output and shell history.
+
+**POSIX shell wrapper** (reads the same variables; prints only the URL, which is the secret):
 ```bash
-scripts/get_mcp_url.sh YOUR_KEY your-domain.com
+scripts/get_mcp_url.sh your-domain.com
+scripts/get_mcp_url.sh --no-https localhost:8080
 ```
 
-**Manual calculation:**
-```python
-import hashlib
-api_key = "your-api-key"
-md5_salt = "your-salt"  # Optional
-hash_input = f"{md5_salt}{api_key}" if md5_salt else api_key
-api_key_hash = hashlib.sha256(hash_input.encode()).hexdigest()
-print(f"https://domain.com/app/{api_key}/{api_key_hash}/mcp")
+**Shell:**
+```bash
+printf '%s' "$MD5_SALT$MCP_API_KEY" | shasum -a 256   # first field is <API_KEY_HASH>
 ```
+
+Use `printf '%s'`, not `echo`, so no newline is hashed (`sha256sum` works in place of `shasum -a 256`).
 
 ### Security Features
 
@@ -143,10 +150,13 @@ print(f"https://domain.com/app/{api_key}/{api_key_hash}/mcp")
 - Invalid authentication paths trigger a 30-second delay before returning 404
 - This makes brute-force attacks impractical (e.g., testing 1000 keys would take 8+ hours)
 - Health check endpoint (`/app/health`) is exempt from delays
-- Failed attempts are logged with source IP for monitoring
+- Failed attempts are logged with source IP for monitoring (never the attempted path)
+- No redirects: a trailing slash gets a 404, never a `Location` header that would repeat the path
+
+**Log redaction:** the key and hash, calendar feed URLs (and their long path and query tokens) and the `DATABASE_URL` password are replaced with `[REDACTED]` in the message, arguments, traceback and stack info of every record created through Python `logging` in the process, FastMCP's and uvicorn's loggers included. Not covered: `extra` fields, text printed without `logging`, partial or split values, and secrets under 8 characters (URL tokens under 16). The feed services log only `scheme://host` of a feed URL. The startup log prints the endpoint as `/app/[REDACTED]/[REDACTED]/mcp`.
 
 **Best Practices:**
-- Use strong API keys (32+ bytes, generated with `openssl rand -base64 32`)
+- Use strong API keys (32+ characters, generated with `openssl rand -hex 32`)
 - Configure `MD5_SALT` for additional security layer
 - Monitor logs for repeated failed authentication attempts
 - Consider IP-based rate limiting at your reverse proxy
@@ -154,14 +164,14 @@ print(f"https://domain.com/app/{api_key}/{api_key_hash}/mcp")
 
 ### Available Endpoints
 
-- **Health** (`/health`): Health check (public, no auth required)
-- **MCP** (`/app/{KEY}/{HASH}/mcp`): MCP protocol endpoint (authenticated)
+- **Health** (`/app/health`): Health check (public, no auth required); returns `{"status": "healthy", "server": "CalendarMCP", "version": ...}` and never initializes the services
+- **MCP** (`/app/<MCP_API_KEY>/<API_KEY_HASH>/mcp`): MCP protocol endpoint (authenticated)
 
 ### Security Benefits
 
-1. **Two-Factor Protection**: Requires both API key and hash
+1. **Path secret**: The key and its salted hash must both be in the path; with a salt, the key alone does not give the URL
 2. **Hash Not Stored**: Hash calculated at runtime
-3. **Path Obfuscation**: Even with one factor, endpoint is inaccessible
+3. **Tarpit**: Wrong guesses under `/app/` wait 30 seconds before the 404
 4. **No Token Exchange**: Stateless authentication
 
 ## Available MCP Tools
@@ -204,7 +214,7 @@ print(f"https://domain.com/app/{api_key}/{api_key_hash}/mcp")
 
 **1. Generate Strong API Keys:**
 ```bash
-openssl rand -base64 32  # Minimum 32 bytes recommended
+openssl rand -hex 32  # 64 characters, all valid in the URL path
 ```
 
 **2. Use HTTPS in Production:**
@@ -236,8 +246,9 @@ The server automatically adds security headers:
 - `X-XSS-Protection: 1; mode=block`
 - `Referrer-Policy: no-referrer`
 - `Cache-Control: no-store, no-cache, must-revalidate, private`
+- `Content-Security-Policy: default-src 'none'`
 
-Access logs are disabled to prevent API key leakage.
+Access logs are disabled and the remaining logs are redacted as described under Log redaction above.
 
 ### Key Rotation
 
@@ -245,8 +256,8 @@ If API key is compromised:
 
 ```bash
 # 1. Generate new key and salt
-NEW_KEY=$(openssl rand -base64 32)
-NEW_SALT=$(openssl rand -base64 32)
+NEW_KEY=$(openssl rand -hex 32)
+NEW_SALT=$(openssl rand -hex 32)
 
 # 2. Update .env.local file
 echo "MCP_API_KEY=$NEW_KEY" >> .env.local
@@ -257,7 +268,7 @@ docker-compose down
 docker-compose up -d
 
 # 4. Get new endpoint URLs
-python scripts/verify_auth.py --api-key "$NEW_KEY" --md5-salt "$NEW_SALT" --domain your-domain.com
+MCP_API_KEY="$NEW_KEY" MD5_SALT="$NEW_SALT" python scripts/verify_auth.py --domain your-domain.com
 
 # 5. Update MCP clients with new URLs
 ```
@@ -306,12 +317,7 @@ docker stop pgtest
 ### Test HTTP Endpoints
 
 ```bash
-# Calculate endpoint URLs (with salt for enhanced security)
-python scripts/verify_auth.py --api-key "$MCP_API_KEY" --md5-salt "$MD5_SALT" --domain localhost:8080 --no-https
-
-# Or using environment variables
-export MCP_API_KEY="your-api-key"
-export MD5_SALT="your-salt"
+# Calculate endpoint URLs (MCP_API_KEY and MD5_SALT exported in the environment)
 python scripts/verify_auth.py --domain localhost:8080 --no-https
 
 # Test health check (public endpoint)
@@ -347,7 +353,8 @@ docker logs calendar-mcp
 # Common causes:
 # - Missing ICAL_FEED_CONFIGS
 # - Invalid JSON in ICAL_FEED_CONFIGS
-# - Missing MCP_API_KEY (HTTP mode)
+# - Missing MCP_API_KEY with a non-loopback HOST ("Refusing to start", exit 1)
+# - MCP_API_KEY with characters outside A-Z a-z 0-9 - _
 ```
 
 ## Architecture
@@ -358,7 +365,7 @@ MCP Client
 Docker Container
      ↓
 MCP Server (FastMCP)
-     └─ server_remote.py (HTTP API)
+     └─ src/server_remote.py (HTTP API, `python -m src.server_remote`)
           ↓
 Calendar Service (services/ical.py)
      ├─ Feed Parser (icalendar)

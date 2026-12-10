@@ -13,7 +13,7 @@ This is a **Model Context Protocol (MCP) server** for calendar management. The s
 
 ### Deployment
 
-**HTTP mode** (`server_remote.py`): HTTP API with dual-factor authentication
+**HTTP mode** (`server_remote.py`): HTTP API with path-secret authentication
 
 ## Architecture
 
@@ -24,7 +24,8 @@ This is a **Model Context Protocol (MCP) server** for calendar management. The s
 - Transport: HTTP
 - Use: Remote access, production deployment
 - Port: 8080 (default)
-- Authentication: Dual-factor path (API key + MD5 hash)
+- Run: `python -m src.server_remote` (no module-level ASGI app)
+- Authentication: Path secret (API key + SHA-256 hash derived from it)
 
 ### Service Layer (`services/`)
 
@@ -98,9 +99,10 @@ def get_events_today() -> Dict[str, Any]:
 
 ### HTTP Mode Specific
 
-- `MCP_API_KEY`: API key for authentication
+- `MCP_API_KEY`: API key for authentication; ASCII `[A-Za-z0-9_-]`; required unless `HOST` is loopback
+- `MD5_SALT`: Salt for the SHA-256 path hash (historical name, no MD5)
 - `HOST`: Bind address (default: `0.0.0.0`)
-- `PORT`: Listen port (default: `80`)
+- `PORT`: Listen port (default: `8080`)
 
 ### Cache
 
@@ -114,11 +116,11 @@ def get_events_today() -> Dict[str, Any]:
 
 **HTTP mode:**
 ```bash
-# Unauthenticated (development only)
-python server_remote.py
+# Unauthenticated (development only; loopback HOST required)
+HOST=127.0.0.1 python -m src.server_remote
 
 # Authenticated (recommended)
-MCP_API_KEY=test-key python server_remote.py
+MCP_API_KEY="<MCP_API_KEY>" python -m src.server_remote
 ```
 
 ### Testing
@@ -210,21 +212,25 @@ def _register_mcp_tools(self, mcp_instance: FastMCP):
 
 ### Authentication (server_remote.py)
 
-**Dual-Factor Path Authentication:**
+**Path-Secret Authentication** (the hash is derived from the key, not a second factor):
 
 When `MCP_API_KEY` is set:
-1. Hash calculated on startup: `hashlib.sha256(api_key.encode()).hexdigest()`
-2. Endpoints mounted at: `/{api_key}/{api_key_hash}/endpoint`
-3. Security headers added via middleware
-4. Access logs disabled to prevent key leakage
+1. Hash calculated on startup: `hashlib.sha256(f"{MD5_SALT}{api_key}".encode()).hexdigest()`
+2. Endpoints mounted at: `/app/{api_key}/{api_key_hash}/endpoint`
+3. Security headers added via middleware; no slash redirects
+4. Access logs disabled; key, hash, feed URLs/tokens and the DB password redacted from records created through `logging` (`src/log_redaction.py`; not `extra` fields, partial values, or secrets under 8 chars)
+
+Without `MCP_API_KEY`: unauthenticated at `/mcp`, only on a loopback `HOST` (else exit 1),
+with FastMCP's `HostOriginGuardMiddleware(mode="strict")` wrapping the whole app (health and
+404s included); lazy init sits inside the mount, so a rejected request never initializes.
 
 **Endpoints:**
-- MCP: `/{api_key}/{api_key_hash}/mcp` (authenticated)
-- Health: `/health` (public, no auth)
+- MCP: `/app/{api_key}/{api_key_hash}/mcp` (authenticated)
+- Health: `/app/health` (public, no auth)
 
 **Scripts for URL calculation:**
 - `scripts/verify_auth.py`: Python script with detailed output
-- `scripts/get_mcp_url.sh`: Bash script with clipboard copy
+- `scripts/get_mcp_url.sh`: POSIX sh wrapper; reads `MCP_API_KEY`/`MD5_SALT` from the environment and prints only the URL (which is the secret); no clipboard
 
 ### Caching Strategy
 
@@ -449,7 +455,7 @@ if service:
 ### Enable Debug Logging
 
 ```bash
-DEBUG=true python server.py
+DEBUG=true python -m src.server
 ```
 
 ### Test Calendar Parsing
@@ -503,18 +509,24 @@ print(cache.get("probe"), cache.info())  # errors count in cache.get_stats().err
 
 ```
 calendar-mcp/
-├── server_remote.py          # HTTP API entry point
-├── services/
-│   ├── __init__.py
-│   ├── ical.py              # Calendar service
-│   └── cache.py             # Cache service (PostgreSQL / memory)
+├── src/
+│   ├── server.py            # MCP tools; stdio entry (python -m src.server)
+│   ├── server_remote.py     # HTTP entry (python -m src.server_remote)
+│   ├── log_redaction.py     # Process-wide secret redaction for logging
+│   ├── _version.py
+│   └── services/
+│       ├── __init__.py
+│       ├── ical.py          # Calendar service
+│       └── cache.py         # Cache service (PostgreSQL / memory)
 ├── tests/
 │   ├── conftest.py          # Pytest fixtures
 │   ├── test_ical.py         # Calendar tests
+│   ├── test_server_remote.py  # HTTP auth, bind policy, redaction
+│   ├── test_log_redaction.py  # Redaction edge cases, feed/DB secrets
 │   └── test_current_datetime.py
 ├── scripts/
 │   ├── verify_auth.py       # Calculate auth URLs
-│   └── get_mcp_url.sh       # Bash version
+│   └── get_mcp_url.sh       # POSIX sh version (env only)
 ├── Dockerfile               # HTTP mode (optimized)
 ├── docker-compose.yml       # Docker compose config
 ├── .env.example             # Environment template

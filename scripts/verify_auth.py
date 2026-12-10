@@ -39,7 +39,7 @@ def calculate_mcp_url(
     https: bool = True,
     md5_salt: str = "",
 ) -> dict:
-    """Calculate MCP endpoint URLs with dual-factor authentication"""
+    """Calculate MCP endpoint URLs (path secret: key + hash derived from salt and key)"""
 
     # Calculate hash of API key with optional salt
     if md5_salt:
@@ -72,34 +72,27 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Calculate MCP endpoint URLs with dual-factor authentication",
+        description="Calculate the MCP endpoint URL (path secret: key + derived hash)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-Examples:
-  # From environment variable
-  export MCP_API_KEY="your-api-key"
-  export MD5_SALT="your-salt"
+Examples (MCP_API_KEY and MD5_SALT exported in the environment, e.g. from your
+secret manager; prefer this to --api-key/--md5-salt, which are visible in `ps`
+and saved in shell history):
   python verify_auth.py --domain your-domain.com
-
-  # From command line with salt
-  python verify_auth.py --api-key your-api-key --md5-salt your-salt --domain your-domain.com
-
-  # Without salt (legacy mode)
-  python verify_auth.py --api-key your-api-key --domain your-domain.com
-
-  # Local testing (HTTP)
-  python verify_auth.py --api-key test-key --md5-salt test-salt --domain localhost:8080 --no-https
+  python verify_auth.py --domain your-domain.com --show-secrets
+  python verify_auth.py --domain localhost:8080 --no-https
         """,
     )
 
     parser.add_argument(
         "--api-key",
-        help="API key (or set MCP_API_KEY environment variable)",
+        help="API key; default: MCP_API_KEY from the environment (preferred)",
         default=os.getenv("MCP_API_KEY"),
     )
     parser.add_argument(
         "--md5-salt",
-        help="MD5 salt (or set MD5_SALT environment variable)",
+        help="Salt prepended to the key before SHA-256 (historical name); "
+        "default: MD5_SALT from the environment (preferred)",
         default=os.getenv("MD5_SALT", ""),
     )
     parser.add_argument(

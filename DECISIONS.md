@@ -1,0 +1,113 @@
+# Decisions
+
+Project-specific decisions for calendar-mcp. Each entry is final unless a later entry
+replaces it.
+
+## 2026-12-09: HTTP auth hardening back-ported from ita-mcp
+
+Source: the adversarial review of ita-mcp's implementation of the shared path-secret
+scheme (`/app/<MCP_API_KEY>/<sha256(MD5_SALT + MCP_API_KEY)>/mcp`, public `/app/health`,
+30 s tarpit on a 404 under `/app/`). The scheme itself (path layout, hash, variable names,
+tarpit duration) is unchanged. Decisions, all final:
+
+1. **Log redaction everywhere.** Once a key is set, the key and hash are redacted from
+   every log record at creation (a LogRecord factory wrapper), covering non-propagating
+   loggers such as `fastmcp`, handlers added after startup, %-arguments, inline text and
+   tracebacks. If redaction raises, the record is dropped (fail closed). No startup line
+   prints the endpoint with the secret; it is logged as `/app/[REDACTED]/[REDACTED]/mcp`.
+2. **ASCII-only key validation.** `MCP_API_KEY` must fully match ASCII `[A-Za-z0-9_-]`
+   with at least one letter or digit (`str.isalnum()` accepted Unicode); a trailing
+   newline is rejected; errors never echo the key.
+3. **No key, loopback only.** With `MCP_API_KEY` unset or empty the server is
+   unauthenticated and starts only if `HOST` is loopback (`localhost`, `127.0.0.0/8`,
+   `::1`), with FastMCP's Host/Origin (DNS-rebinding) guard on; otherwise it exits with
+   status 1 and a stderr message saying what to set. `HOST` still defaults to `0.0.0.0`
+   and `PORT` to `8080`, so a keyless start with the defaults now fails by design.
+4. **No module-level ASGI `app`.** `src/server_remote.py` exposes `create_app(...)` and
+   `run()`; the image runs `python -m src.server_remote`. Nothing importable builds the
+   app at import time, so `uvicorn src.server_remote:app` cannot bypass the bind check.
+5. **No redirects.** `redirect_slashes=False` on the FastAPI app and on the MCP router,
+   so no `Location` header ever repeats the key and hash.
+6. **Docs.** The hash is SHA-256 (not MD5; `MD5_SALT` is a historical name); the keyless
+   rule, the key charset and the `printf '%s' ... | shasum -a 256` recipe are documented.
+
+## 2026-12-09: Follow-up hardening (independent verifier findings)
+
+1. **Keyless lazy init runs after the Host/Origin guard.** Superseded by round three,
+   item 3 below (fleet-standard guard placement).
+2. **HEALTHCHECK follows `PORT`** (default 8080). Host changed to `localhost` in round
+   three, item 5 below.
+3. **One normalized HOST is checked, bound and logged.** `normalize_host` strips
+   whitespace and IPv6 brackets and lowercases, so `[::1]` and `LOCALHOST` work and the
+   logged URL is well formed. IPv4-mapped IPv6 (`::ffff:127.0.0.1`) is refused: Python
+   calls it loopback, but binding it depends on the platform's dual-stack settings, and
+   the check accepts only what it can prove binds to loopback. `127.1` and `localhost.`
+   are refused too (not parsed by `ipaddress`). Before calling uvicorn, `run()` test-binds
+   the address and exits 1 with a message if it cannot (unconfigured 127.x, no IPv6,
+   port in use), so every refusal is exit 1 rather than uvicorn's exit 3.
+4. **Feed URLs and the database password are secrets in logs.** Services log only
+   `scheme://host[:port]` of a feed, plus the calendar name, HTTP status or exception
+   type; never the URL, the feed config string or `{e}` of a fetch error. Feed URLs,
+   their long path/query tokens and the `DATABASE_URL` password are registered for
+   redaction as defence in depth.
+5. **`scripts/get_mcp_url.sh`** computes `sha256(MD5_SALT + key)` from the environment
+   only, prints only the endpoint URL (the URL is the secret) and the public
+   `/app/health` URL on stderr, and copies nothing to the clipboard.
+6. **Secrets come from the environment.** `verify_auth.py` reads `MCP_API_KEY`/`MD5_SALT`
+   when the options are omitted, and the docs use that form; "dual-factor" wording is
+   gone (the hash is derived from the key, not a second factor). The redaction claim
+   is scoped to records created through `logging`; `extra` fields, text printed without
+   `logging` and partial values are not covered.
+7. **`/app/health` returns `status`, `server` and `version` only.** `initialized` leaked
+   whether the server had been used; no consumer read it.
+8. **Redaction is total over argument types** (unhashable values, objects whose
+   `__str__` raises, mappings, stack info). Mappings are masked by content, never
+   wholesale by key name, except a logged ASGI scope, whose path keys follow the
+   `/app/health` allowlist. Dropping a record is the last resort only.
+9. **Minimum secret lengths: 8 characters, 16 for URL tokens.** Shorter values are not
+   registered for redaction, because masking them everywhere would mangle ordinary log
+   text (a 4-character key would redact every word that contains it). A key under 8
+   characters is accepted with a warning that says redaction is disabled for it; 8 to
+   15 characters get the existing "too short" warning and stay redacted. URL path
+   segments and query values are registered from 16 characters (feed tokens are long;
+   `ical`, `basic.ics` and host names must stay readable).
+10. **The stdio entry point stays stdio.** `python -m src.server` calls
+    `mcp.run(transport="stdio")`, so `FASTMCP_TRANSPORT=http` (from the environment or a
+    loaded `.env`) cannot make it serve unauthenticated HTTP. Serving `src.server:mcp`
+    over HTTP any other way (e.g. `uvicorn --factory src.server:mcp.http_app`) bypasses
+    every check; that is documented, not prevented.
+11. **fastmcp floor raised to `>=4.2.7`** (owner decision; supersedes "no pin changes"
+    for this dependency only). The keyless Host/Origin guard relies on
+    fastmcp's Host/Origin guard (`http_app(host_origin_protection=...)`, and since round
+    three `HostOriginGuardMiddleware(mode="strict")`), confirmed on 4.2.7 and not on the
+    old `>=4.1.3` floor. fastmcp 4.2.7 needs
+    `mcp>=2.3.0,<3` (via `fastmcp-slim[server]`); the project does not pin `mcp`
+    directly, so no `mcp` floor was added.
+
+## 2026-12-09: Round three (fleet-wide verifier findings)
+
+1. **Generated feed names come from the hostname only.** The default name is the first
+   label of `urlsplit(url).hostname` (no `user:password@`, no port, lowercased), plus
+   the last path segment only if it is not `*.ics` and shorter than 16 characters (the
+   URL-token threshold). The name is logged and returned to MCP clients
+   (`list_feeds`, `source_feed_name`). The feed id stays an 8-hex-digit MD5 prefix of
+   the URL (unchanged; it is not reversible to the URL).
+2. **Redaction matches secrets as containers print them.** Each registered secret is
+   also matched in its `repr()` spellings (with and without `'` escaped) and its JSON
+   spelling; list/tuple/set/frozenset items and mapping keys and values are masked
+   one by one (depth 4), so a quote or backslash in a secret cannot defeat masking.
+3. **Fleet-standard keyless guard.** Without a key the whole app is wrapped in
+   FastMCP's `HostOriginGuardMiddleware(mode="strict")` (health and the 404 handler
+   included) and the inner MCP app runs with `host_origin_protection=False`; lazy
+   initialization sits inside the mount. This replaces passing the lazy init as
+   FastMCP `http_app(middleware=...)`, which depended on FastMCP's internal middleware
+   order. Keyed mode is unchanged (no guard; a reverse proxy forwards the public Host).
+4. **HOST is normalized exactly once** (whitespace, case, one enclosing bracket pair,
+   so `[localhost]` is accepted too; empty or whitespace-only means unset) in
+   `run()`; that value is checked, bound and logged, and refusals quote HOST as typed.
+   `[[::1]]` and zone-scoped addresses (`::1%lo0`) are refused like any non-loopback
+   HOST. Before uvicorn starts, every address the HOST resolves to is test-bound
+   (IPv6 with `IPV6_V6ONLY`, as asyncio binds), and an unencodable name (a label over
+   63 characters) is refused; all of these exit 1 with a message.
+5. **HEALTHCHECK targets `localhost`**, still following `PORT`: Python tries
+   127.0.0.1 and ::1, so it works for `HOST=::1` as well as all-interfaces binds.

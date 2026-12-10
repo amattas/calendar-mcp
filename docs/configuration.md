@@ -25,23 +25,50 @@ The Calendar MCP server is configured primarily via environment variables.
 
 ## HTTP Mode
 
-Used by `src/server_remote.py` for remote access:
+Used by `src/server_remote.py` (run as `python -m src.server_remote`) for remote access:
 
-- `MCP_API_KEY` – API key for authentication (strongly recommended)
-- `MD5_SALT` – Salt for MD5 hash (optional, recommended)
-- `HOST` – Bind address (default: `0.0.0.0`)
-- `PORT` – Listen port (default: `80`)
+- `MCP_API_KEY` – API key for path authentication; required unless `HOST` is a loopback address
+- `MD5_SALT` – Salt prepended to the key before SHA-256 hashing (optional, recommended; the name
+  is historical, no MD5 is involved)
+- `HOST` – Bind address (default: `0.0.0.0`; empty or whitespace-only counts as unset). Surrounding
+  whitespace, case and one pair of enclosing brackets are ignored (`[::1]`, `[localhost]`)
+- `PORT` – Listen port (default: `8080`)
 
 The HTTP MCP endpoint has the form:
 
 ```text
-https://your-domain.com/app/{API_KEY}/{API_KEY_HASH}/mcp
+https://your-domain.com/app/<MCP_API_KEY>/<API_KEY_HASH>/mcp
 ```
 
-where `API_KEY_HASH` is calculated as:
+where `API_KEY_HASH` is the hex SHA-256 of:
 
-- `MD5(MD5_SALT + API_KEY)` when `MD5_SALT` is set, or
-- `MD5(API_KEY)` in legacy mode.
+- `MD5_SALT + MCP_API_KEY` when `MD5_SALT` is set, or
+- `MCP_API_KEY` alone when it is not.
+
+```bash
+printf '%s' "$MD5_SALT$MCP_API_KEY" | shasum -a 256   # first field is <API_KEY_HASH>
+```
+
+`python scripts/verify_auth.py --domain your-domain.com` with `MCP_API_KEY` and `MD5_SALT` in the environment (the `--api-key`/`--md5-salt` options work too, but arguments show up in `ps` and shell history); `scripts/get_mcp_url.sh your-domain.com` prints only the URL, which is the secret
+prints the same URL.
+
+Rules enforced at startup:
+
+- **Key format:** ASCII letters, digits, `-` and `_` only, with at least one letter or digit.
+  Anything else (non-ASCII letters or digits, a trailing newline, `+`, `/`, `=`) stops the server;
+  the error never repeats the key. Generate one with `openssl rand -hex 32`.
+- **No key, loopback only:** with `MCP_API_KEY` unset or empty the server is unauthenticated at
+  `/mcp` and starts only if `HOST` is `localhost`, in `127.0.0.0/8` or `::1` (no zone id, no
+  IPv4-mapped form); every request, `/app/health` and 404s included, then gets 421 if its
+  `Host` header is not `127.0.0.1`, `localhost`, `::1` or the bound address, and 403 if it
+  has an `Origin` that is neither loopback nor its own origin (DNS-rebinding protection). Any other `HOST`, including the default `0.0.0.0`, exits with status 1 and a
+  message saying to set `MCP_API_KEY` or `HOST=127.0.0.1`; so does a `HOST`/`PORT` that
+  cannot be bound on every address it resolves to.
+
+Only the `src.server_remote` entry point applies these key, hash and bind checks.
+`python -m src.server` is stdio only, whatever `FASTMCP_TRANSPORT` says. Serving
+`src.server:mcp` over HTTP any other way (for example
+`uvicorn --factory src.server:mcp.http_app`) is unauthenticated; do not deploy it.
 
 ## Cache (Optional)
 

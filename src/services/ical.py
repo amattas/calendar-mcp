@@ -5,6 +5,7 @@ import logging
 from datetime import date, datetime, timedelta
 from threading import Lock, Timer
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import recurring_ical_events  # type: ignore[import-untyped]
 import requests
@@ -12,6 +13,12 @@ from dateutil import parser as date_parser
 from dateutil.tz import UTC
 from icalendar import Calendar, Component
 
+from ..log_redaction import (
+    MIN_URL_TOKEN_LENGTH,
+    register_secrets,
+    safe_url,
+    url_secrets,
+)
 from .cache import CacheConfig, CacheTTL, cache_aside
 
 if TYPE_CHECKING:
@@ -26,6 +33,9 @@ class CalendarFeed:
     """Represents a named calendar feed"""
 
     def __init__(self, url: str, name: str | None = None):
+        # The URL carries a secret token: redact it from every log record from now
+        # on (defence in depth; this module logs only safe_url(url)).
+        register_secrets(*url_secrets(url))
         self.url = url
         self.name = name or self._generate_name_from_url(url)
         # MD5 used only for a short, stable identifier (not for security)
@@ -35,15 +45,28 @@ class CalendarFeed:
         self.error: str | None = None
 
     def _generate_name_from_url(self, url: str) -> str:
-        """Generate a default name from URL"""
-        from urllib.parse import urlparse
+        """Generate a default name from URL: first host label, plus a short path part.
 
-        parsed = urlparse(url)
-        domain = parsed.netloc.replace("www.", "").split(".")[0]
-        path = parsed.path.strip("/").split("/")[-1] if parsed.path else ""
-        if path and not path.endswith(".ics"):
-            return f"{domain}-{path}"
-        return domain or "calendar"
+        The name is logged and returned to MCP clients, so it never comes from the
+        netloc (which carries ``user:password@``) and never includes a path segment
+        long enough to be a token (MIN_URL_TOKEN_LENGTH, as for log redaction).
+        """
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""  # lowercased, no userinfo, no port
+        except ValueError:
+            return "calendar"
+        domain = host.removeprefix("www.").split(".")[0]
+        if not domain:
+            return "calendar"
+        segment = parts.path.strip("/").split("/")[-1]
+        if (
+            segment
+            and not segment.endswith(".ics")
+            and len(segment) < MIN_URL_TOKEN_LENGTH
+        ):
+            return f"{domain}-{segment}"
+        return domain
 
 
 class MultiCalendarService:
@@ -159,7 +182,8 @@ class MultiCalendarService:
         try:
             self.refresh_all_calendars()
         except Exception as e:
-            logger.error(f"Auto-refresh failed: {e}")
+            # Type only: the exception text can carry a feed URL with its token.
+            logger.error("Auto-refresh failed (%s)", type(e).__name__)
         finally:
             self._schedule_refresh()
 
@@ -206,7 +230,10 @@ class MultiCalendarService:
         """Refresh a single calendar"""
         with self._lock:
             try:
-                logger.info(f"Fetching calendar '{feed.name}' from: {feed.url}")
+                # Scheme and host only: feed URLs carry secret tokens.
+                logger.info(
+                    "Fetching calendar '%s' from %s", feed.name, safe_url(feed.url)
+                )
                 response = requests.get(
                     feed.url, timeout=90
                 )  # Increased timeout for slow feeds
@@ -277,7 +304,13 @@ class MultiCalendarService:
                 else:
                     error_msg = f"HTTP error {e.response.status_code} for calendar '{feed.name}': {e!s}"
 
-                logger.error(f"HTTP error fetching feed '{feed.name}': {e}")
+                # Status only: requests' message ends with the full feed URL.
+                logger.error(
+                    "HTTP error fetching feed '%s' from %s: status %s",
+                    feed.name,
+                    safe_url(feed.url),
+                    getattr(e.response, "status_code", "unknown"),
+                )
                 feed.error = str(e)
                 return {
                     "status": "error",
@@ -297,8 +330,12 @@ class MultiCalendarService:
                     "  • Try removing and re-adding the feed\n"
                     "  • Verify the calendar URL format is correct"
                 )
+                # Type only: connection errors quote the URL's path and query.
                 logger.error(
-                    f"Failed to fetch calendar '{feed.name}' from {feed.url}: {e}"
+                    "Failed to fetch calendar '%s' from %s (%s)",
+                    feed.name,
+                    safe_url(feed.url),
+                    type(e).__name__,
                 )
                 feed.error = str(e)
                 return {

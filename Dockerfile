@@ -53,10 +53,14 @@ ENV PORT=8080
 # Expose port 8080 for HTTP access
 EXPOSE 8080
 
-# Lightweight health check that doesn't trigger service initialization
+# Lightweight health check that doesn't trigger service initialization. It follows
+# PORT (default 8080) like the server. localhost resolves to 127.0.0.1 and ::1 and both
+# are tried, so it works for HOST=0.0.0.0, 127.0.0.1, ::, ::1 or localhost; a container
+# bound to one other specific address needs its own health check.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080/app/health').read()" || exit 1
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://localhost:%s/app/health' % (os.environ.get('PORT') or '8080'), timeout=2).read()" || exit 1
 
-# Run with uvloop and httptools for maximum performance
-# Single worker for scale-to-zero scenarios (less memory, faster startup)
-CMD ["python", "-m", "uvicorn", "src.server_remote:app", "--host", "0.0.0.0", "--port", "8080", "--loop", "uvloop", "--http", "httptools", "--workers", "1", "--log-level", "warning", "--no-access-log"]
+# The entry point applies the key and bind checks and runs a single uvicorn worker
+# (uvloop + httptools, warning log level, no access log); HOST/PORT come from ENV.
+# MCP_API_KEY is required here: without it the server refuses a non-loopback HOST.
+CMD ["python", "-m", "src.server_remote"]
