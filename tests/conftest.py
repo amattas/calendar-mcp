@@ -1,10 +1,33 @@
 """Shared fixtures and configuration for tests"""
 
+import logging
 import os
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from src import log_redaction
+
+
+@pytest.fixture(autouse=True)
+def fresh_log_redaction(monkeypatch):
+    """Each test starts with a redaction filter that knows no secret, uninstalled.
+
+    The filter and the record factory are process-global; without this a secret
+    registered by an earlier test would hide a missing registration in a later one.
+    """
+    monkeypatch.setattr(
+        log_redaction, "_redacting_filter", log_redaction._SecretRedactingFilter()
+    )
+    factory = logging.getLogRecordFactory()
+    base = factory
+    while isinstance(base, log_redaction._RedactingRecordFactory):
+        base = base._base
+    logging.setLogRecordFactory(base)
+    yield
+    logging.setLogRecordFactory(factory)
+
 
 # ============================================================================
 # iCalendar Fixtures

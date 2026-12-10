@@ -4,6 +4,7 @@ Calendar MCP Server
 A specialized MCP server for iCalendar feed management and event queries
 """
 
+import json
 import logging
 import os
 from datetime import datetime
@@ -15,6 +16,7 @@ from dotenv import dotenv_values
 from fastmcp import FastMCP
 
 from ._version import __version__
+from .log_redaction import register_secrets, url_secrets
 from .services.cache import Cache, describe_database_url
 
 # Import our service modules
@@ -83,8 +85,6 @@ def get_ical_service() -> MultiCalendarService | None:
             logger.warning("No iCalendar feeds configured")
             return None
 
-        import json
-
         # Check if this is a Name="[JSON]" format (malformed but common)
         if "=" in configs_str and ('"[' in configs_str or "'[" in configs_str):
             # Extract the JSON part after the equals sign
@@ -101,7 +101,8 @@ def get_ical_service() -> MultiCalendarService | None:
                     feed_configs = [feed_configs]
                 logger.info(f"Parsed {len(feed_configs)} feeds from Name=JSON format")
             except (json.JSONDecodeError, IndexError) as e:
-                logger.error(f"Failed to parse Name=JSON format: {e}")
+                # Position only: the config holds secret feed URLs.
+                logger.error("Failed to parse Name=JSON format (%s)", _json_error(e))
                 # Continue to fallback methods below
 
         # If not parsed yet, try standard JSON format
@@ -130,8 +131,10 @@ def get_ical_service() -> MultiCalendarService | None:
                 if configs_str.strip().startswith(
                     "["
                 ) or configs_str.strip().startswith("{"):
-                    logger.error(f"Failed to parse JSON config: {e}")
-                    logger.error(f"Config string: {configs_str[:200]}...")
+                    # Never the config string: it holds secret feed URLs.
+                    logger.error(
+                        "Failed to parse ICAL_FEED_CONFIGS JSON (%s)", _json_error(e)
+                    )
                     return None
 
                 # Fall back to delimiter separated format only for simple formats
@@ -179,7 +182,10 @@ def get_ical_service() -> MultiCalendarService | None:
                 + (" with caching" if cache else "")
             )
         except Exception as e:
-            logger.error(f"Failed to initialize iCalendar service: {e}")
+            # Type only: the exception text can carry a feed URL.
+            logger.error(
+                "Failed to initialize iCalendar service (%s)", type(e).__name__
+            )
             return None
 
     return _ical_service
@@ -191,6 +197,8 @@ def get_cache_service() -> Cache | None:
 
     if _cache_service is None and not _cache_initialized:
         _cache_initialized = True
+        # The database password (and URL) never reach the logs, whoever logs them.
+        register_secrets(*url_secrets(os.getenv("DATABASE_URL")))
         try:
             _cache_service = Cache.from_env()
         except Exception as e:
@@ -505,8 +513,15 @@ def initialize_services() -> None:
         logger.info("✓ iCalendar service initialized")
 
 
-if __name__ == "__main__":
-    # Run the MCP server
+def _json_error(exc: Exception) -> str:
+    """Where a JSON config failed to parse, without echoing any of its content."""
+    if isinstance(exc, json.JSONDecodeError):
+        return f"{exc.msg} at line {exc.lineno} column {exc.colno}"
+    return type(exc).__name__
+
+
+def main() -> None:
+    """Run the MCP server over stdio (``python -m src.server``)."""
     logger.info("Starting CalendarMCP server...")
 
     # Initialize services
@@ -518,5 +533,11 @@ if __name__ == "__main__":
             "No iCalendar feeds configured. Set ICAL_FEED_CONFIGS in .env.local or .env"
         )
 
-    # Run the server using stdio transport
-    mcp.run()
+    # stdio, explicitly: with no transport FastMCP reads FASTMCP_TRANSPORT (which a
+    # .env file loaded above can set) and would serve unauthenticated HTTP. HTTP
+    # goes through src.server_remote, which applies the key and bind checks.
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
