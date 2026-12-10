@@ -260,7 +260,7 @@ def test_health_is_public_and_minimal(
 
 
 @pytest.mark.parametrize(
-    ("api_key", "outcome"),
+    ("candidate", "outcome"),
     [
         ("bad/key-0123456789abcdef", "exit"),
         ("has space-0123456789abcdef", "exit"),
@@ -289,29 +289,29 @@ def test_health_is_public_and_minimal(
     ],
 )
 def test_api_key_validation(
-    caplog: pytest.LogCaptureFixture, api_key: str, outcome: str
+    caplog: pytest.LogCaptureFixture, candidate: str, outcome: str
 ) -> None:
     caplog.set_level(logging.INFO)
     if outcome == "exit":
         with pytest.raises(SystemExit) as exc:
-            server_remote.create_app(api_key, SALT, host="0.0.0.0")
+            server_remote.create_app(candidate, SALT, host="0.0.0.0")
         message = str(exc.value.code)
         assert "MCP_API_KEY" in message
-        assert api_key.strip() not in message
-        assert api_key.strip() not in caplog.text
+        assert candidate.strip() not in message
+        assert candidate.strip() not in caplog.text
         return
-    server_remote.create_app(api_key, SALT, host="0.0.0.0")
+    server_remote.create_app(candidate, SALT, host="0.0.0.0")
     warnings = caplog.text
     assert ("too short" in warnings) is outcome.startswith("warn")
     # A key under the redaction minimum would mangle every log line, so it is not
     # registered, and the warning says so; the hash is registered either way.
     assert ("log redaction is disabled" in warnings) is (outcome == "warn-unredacted")
-    assert api_key not in warnings
-    hash_ = sha256_hex(SALT + api_key)
-    logging.getLogger("probe.key").warning("key=%s hash=%s", api_key, hash_)
+    assert candidate not in warnings
+    hash_ = sha256_hex(SALT + candidate)
+    logging.getLogger("probe.key").warning("key=%s hash=%s", candidate, hash_)
     probe = caplog.records[-1].getMessage()
     assert hash_ not in probe
-    assert (api_key in probe) is (outcome == "warn-unredacted")
+    assert (candidate in probe) is (outcome == "warn-unredacted")
 
 
 @pytest.mark.parametrize(

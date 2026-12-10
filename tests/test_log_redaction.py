@@ -29,9 +29,9 @@ TOKEN = "tok" + secrets.token_hex(12)
 QUERY_TOKEN = "q" + secrets.token_hex(10)
 FEED_HOST = "calendar.example.com"
 FEED_URL = f"https://{FEED_HOST}/ical/{TOKEN}/basic.ics?key={QUERY_TOKEN}"
-DB_PASSWORD = "pw" + secrets.token_hex(8)
-DATABASE_URL = f"postgresql://cal:{DB_PASSWORD}@db.example.com:5432/calendar_mcp"
-MARKERS = (TOKEN, QUERY_TOKEN, DB_PASSWORD)
+DB_PW_MARKER = "pw" + secrets.token_hex(8)
+DATABASE_URL = f"postgresql://cal:{DB_PW_MARKER}@db.example.com:5432/calendar_mcp"
+MARKERS = (TOKEN, QUERY_TOKEN, DB_PW_MARKER)
 
 ICAL = b"""BEGIN:VCALENDAR
 VERSION:2.0
@@ -152,7 +152,7 @@ def test_redaction_is_total_over_odd_records(
             "ical basic.ics alt ics h.example.com",
             False,
         ),
-        (log_redaction.url_secrets(DATABASE_URL), f"pw {DB_PASSWORD}", True),
+        (log_redaction.url_secrets(DATABASE_URL), f"pw {DB_PW_MARKER}", True),
         (log_redaction.url_secrets("postgresql://u:short@db/x"), "a short b", False),
     ],
     ids=[
@@ -280,7 +280,7 @@ def test_database_url_password_is_registered(
     caplog.set_level(logging.DEBUG)
     server.get_cache_service()
     logging.getLogger("psycopg.probe").error("connection to %s failed", DATABASE_URL)
-    logging.getLogger("psycopg.probe").error("password %s rejected", DB_PASSWORD)
+    logging.getLogger("psycopg.probe").error("password %s rejected", DB_PW_MARKER)
     assert "connection to" in caplog.text
     assert_no_markers(caplog.text)
 

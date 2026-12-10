@@ -34,7 +34,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 # logging on import; it builds no HTTP app.
 from . import server
 from ._version import __version__
-from .log_redaction import MIN_SECRET_LENGTH, register_secrets
+from .log_redaction import MIN_REDACTED_LENGTH, register_secrets
 
 _REDACTED = "[REDACTED]"
 
@@ -86,13 +86,13 @@ def validate_api_key(api_key: str) -> None:
             "'-' and '_', with at least one letter or digit "
             "(for example: openssl rand -hex 32)."
         )
-    if len(api_key) < MIN_SECRET_LENGTH:
+    if len(api_key) < MIN_REDACTED_LENGTH:
         logger.warning(
             "MCP_API_KEY is too short, and log redaction is disabled for a key under "
             "%d characters (it would mask ordinary words), so the key can appear in "
             "logs. Use at least 32 random characters (for example: openssl rand -hex "
             "32).",
-            MIN_SECRET_LENGTH,
+            MIN_REDACTED_LENGTH,
         )
     elif len(api_key) < _MIN_KEY_LENGTH:
         logger.warning(

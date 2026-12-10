@@ -65,3 +65,10 @@ python_version = "3.14"
 files = ["src"]
 strict = true
 warn_unreachable = true
+
+# recurring-ical-events ships type information (py.typed) only from 3.10; older
+# releases allowed by the floor are untyped. ignore_missing_imports only silences
+# the "untyped/missing" error: when the package is typed, mypy still checks against it.
+[[tool.mypy.overrides]]
+module = ["recurring_ical_events", "recurring_ical_events.*"]
+ignore_missing_imports = true

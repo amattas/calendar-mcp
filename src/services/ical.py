@@ -7,7 +7,7 @@ from threading import Lock, Timer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import recurring_ical_events  # type: ignore[import-untyped]
+import recurring_ical_events
 import requests
 from dateutil import parser as date_parser
 from dateutil.tz import UTC

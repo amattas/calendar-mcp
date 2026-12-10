@@ -11,7 +11,7 @@ the record factory runs), text written to stdout/stderr without ``logging``, and
 partial values (a secret split across a word boundary or truncated is not matched;
 uvicorn's request lines are the exception, see ``_REQUEST_LINE_TARGET``).
 
-Values shorter than ``MIN_SECRET_LENGTH`` are never registered: masking a short
+Values shorter than ``MIN_REDACTED_LENGTH`` are never registered: masking a short
 string everywhere would mangle every log line that happens to contain it.
 """
 
@@ -27,7 +27,7 @@ from typing import Any
 # 8 characters: long enough that ordinary words and numbers in log lines are not
 # masked by accident, short enough to cover realistic passwords. A key shorter than
 # this is rejected as weak by the server's warning anyway.
-MIN_SECRET_LENGTH = 8
+MIN_REDACTED_LENGTH = 8
 # URL path segments and query values are registered only from this length: tokens
 # in calendar URLs are long, while short parts ("ical", "basic.ics", "en") are not
 # secret and would mask ordinary words.
@@ -117,10 +117,10 @@ class _SecretRedactingFilter(logging.Filter):
         self._pattern = re.compile(r"(?!)")  # matches nothing until add()
 
     def add(self, *values: str) -> list[str]:
-        """Register values of at least MIN_SECRET_LENGTH; returns those skipped."""
-        skipped = [v for v in values if v and len(v) < MIN_SECRET_LENGTH]
+        """Register values of at least MIN_REDACTED_LENGTH; returns those skipped."""
+        skipped = [v for v in values if v and len(v) < MIN_REDACTED_LENGTH]
         for value in values:
-            if value and len(value) >= MIN_SECRET_LENGTH:
+            if value and len(value) >= MIN_REDACTED_LENGTH:
                 # Also as repr() and JSON escape it: a container renders its items
                 # with repr(), so a quote or backslash in a secret is escaped there.
                 self._secrets.update(_escaped_forms(value))
@@ -272,7 +272,7 @@ class _RedactingRecordFactory:
 def register_secrets(*secrets: str | None) -> list[str]:
     """Redact these values from every log record from now on.
 
-    Values shorter than MIN_SECRET_LENGTH are not registered; they are returned so
+    Values shorter than MIN_REDACTED_LENGTH are not registered; they are returned so
     the caller can warn. Empty values are ignored.
     """
     skipped = _redacting_filter.add(*(s for s in secrets if s))
