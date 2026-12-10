@@ -16,5 +16,6 @@ jobs:
       packages: write
     with:
       ref: ${{ inputs.ref }}
-      verify: true
+      # verify runs node-ci (npm ci); this is a Python image and Checks gates main.
+      verify: false
       platforms: linux/amd64,linux/arm64
