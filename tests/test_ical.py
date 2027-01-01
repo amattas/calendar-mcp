@@ -756,6 +756,19 @@ def test_feed_wide_expansion_limits(monkeypatch, limit):
     assert result["truncated"] is True
 
 
+def test_reversed_range_is_empty_and_not_flagged():
+    service = _service_with(
+        _vevent("moved", "DTSTART:20260101T080000Z", "RRULE:FREQ=DAILY"),
+        _vevent("moved", "DTSTART:20260305T120000Z", "RECURRENCE-ID:20260304T080000Z"),
+    )
+    assert service.get_events_between_resource("2026-04-15", "2026-02-15") == {
+        "start_date": "2026-04-15",
+        "end_date": "2026-02-15",
+        "events": [],
+        "events_count": 0,
+    }
+
+
 def test_expansion_within_limits_matches_the_library():
     """Guarded expansion changes nothing for ordinary rules, and adds no flag."""
     service = _service_with(

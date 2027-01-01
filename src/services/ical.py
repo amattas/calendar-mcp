@@ -571,6 +571,9 @@ class MultiCalendarService:
         if end_dt is None:
             raise ValueError(f"Invalid end_date: {end_date!r}")
 
+        if end_dt < start_dt:
+            return {"events": [], "warnings": []}
+
         if end_dt - start_dt > timedelta(days=self.max_query_days):
             raise ValueError(
                 f"Date range of {(end_dt - start_dt).days} days exceeds the maximum "
