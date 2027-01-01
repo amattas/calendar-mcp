@@ -1,7 +1,7 @@
 # =============================================================================
 # Build stage: Compile dependencies and create wheels
 # =============================================================================
-FROM python:3.14-slim AS builder
+FROM python:3.15-slim AS builder
 
 WORKDIR /build
 
@@ -19,7 +19,7 @@ RUN pip install --upgrade pip && \
 # =============================================================================
 # Runtime stage: Minimal image with only runtime dependencies
 # =============================================================================
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
