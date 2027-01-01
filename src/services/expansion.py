@@ -1,35 +1,44 @@
 """Bounded expansion of recurring events.
 
 ``recurring_ical_events`` expands a rule by walking it from DTSTART with dateutil, and
-returns every occurrence in the range. A feed is remote input, and one short RRULE can
-make that walk endless (``INTERVAL=0``), very long (``FREQ=SECONDLY`` since 2000) or
-its result huge. ``expand_events`` bounds the work and the result per feed, and says
-what it left out instead of dropping it silently.
+returns every occurrence in the range. A feed is remote input, and its rules can make
+that walk very long (``FREQ=SECONDLY`` since 2000) or its result huge.
+``expand_events`` bounds the work and the result per feed, and says what it left out
+instead of dropping it silently.
+
+These limits are checked between steps, so they hold only while each step is cheap.
+``feed_filter`` guarantees that when the feed is loaded, by refusing other rules.
 """
 
+import logging
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 import recurring_ical_events
+from dateutil.rrule import rrulestr
 from icalendar import Calendar, Component
 from recurring_ical_events import ComponentsWithName, Occurrence, Series
+
+from .feed_filter import MAX_RULE_LENGTH, MAX_RULE_TIMES
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_QUERY_DAYS = 366
 DEFAULT_MAX_OCCURRENCES_PER_EVENT = 2_000
 DEFAULT_MAX_OCCURRENCES_PER_FEED = 10_000
+# Characters of event text in one tool result.
+DEFAULT_MAX_RESULT_CHARS = 10_000_000
+# What an event adds to a result besides its text: the keys, times and feed fields.
+_EVENT_OVERHEAD_CHARS = 500
 # Occurrences walked from DTSTART to the end of the range, per rule: about a year of
 # a per-minute rule, 57 years of an hourly one.
 MAX_RULE_STEPS = 500_000
 # Per feed and query. CPU time, not elapsed time: a throttled container gets the same
-# result as an idle one. Checked between rules and every _CPU_CHECK_STEPS steps.
-MAX_EXPANSION_CPU_SECONDS = 5.0
-_CPU_CHECK_STEPS = 1_000
-# Times of day a single rule may list (BYHOUR x BYMINUTE x BYSECOND): one a minute.
-MAX_RULE_TIMES = 1_440
-MAX_RULE_LENGTH = 2_000
+# result as an idle one. Checked before each event, rule and occurrence.
+MAX_EXPANSION_CPU_SECONDS = 3.0
 # Overlapping pairs of events one conflict query looks at.
 MAX_CONFLICT_PAIRS = 10_000
 
@@ -42,15 +51,18 @@ class ExpansionGuard:
 
     per_event: int
     per_feed: int
+    max_chars: int = DEFAULT_MAX_RESULT_CHARS
     occurrences: int = 0
+    chars: int = 0
     _cut: set[str] = field(default_factory=set)
-    _omitted: int = 0
+    _omitted_rules: int = 0
+    _omitted_events: int = 0
     _started: float = field(default_factory=time.thread_time)
 
     def out_of_time(self) -> bool:
         if time.thread_time() - self._started < MAX_EXPANSION_CPU_SECONDS:
             return False
-        self._cut.add("the time limit for expanding recurring events was reached")
+        self._cut.add("the time limit for reading the feed's events was reached")
         return True
 
     def admit(self) -> bool:
@@ -64,6 +76,18 @@ class ExpansionGuard:
         self.occurrences += 1
         return True
 
+    def admit_text(self, event: dict[str, Any]) -> bool:
+        """Count the text of an event for the result; False if there is no room."""
+        size = text_size(event)
+        if self.chars + size > self.max_chars:
+            self._cut.add(
+                "some events were left out, the result is too large "
+                "(ICAL_MAX_RESULT_CHARS)"
+            )
+            return False
+        self.chars += size
+        return True
+
     def cut_event(self) -> None:
         self._cut.add(
             f"only the first {self.per_event} occurrences of each recurring event are "
@@ -71,18 +95,34 @@ class ExpansionGuard:
         )
 
     def omit_rule(self) -> None:
-        self._omitted += 1
+        self._omitted_rules += 1
+
+    def omit_event(self) -> None:
+        self._omitted_events += 1
 
     def warnings(self) -> list[str]:
         """What is missing from the result, for the client; empty if nothing is."""
         warnings = sorted(self._cut)
-        if self._omitted:
+        if self._omitted_events:
+            warnings.insert(0, f"{self._omitted_events} invalid event(s) omitted")
+        if self._omitted_rules:
             warnings.insert(
                 0,
-                f"{self._omitted} recurrence rule(s) omitted as invalid or too "
+                f"{self._omitted_rules} recurrence rule(s) omitted as invalid or too "
                 "expensive to expand",
             )
         return warnings
+
+
+def text_size(event: dict[str, Any]) -> int:
+    """About how many characters an event takes in a result."""
+    size = _EVENT_OVERHEAD_CHARS
+    for value in event.values():
+        if isinstance(value, str):
+            size += len(value)
+        elif isinstance(value, list):
+            size += sum(len(item) + 4 for item in value)
+    return size
 
 
 def _is_safe_rule(rule: str) -> bool:
@@ -109,6 +149,36 @@ def _is_safe_rule(rule: str) -> bool:
     )
 
 
+def _can_match(rule: str, start: datetime) -> bool:
+    """Whether the rule produces an occurrence within 400 years of its start.
+
+    dateutil looks for the next occurrence until the year 9999. The calendar repeats
+    every 400 years, so the same walk from a start shifted close to that end gives the
+    answer at a small part of the cost. Once a rule matches, its next match is no
+    further away than that either.
+    """
+    parts = dict(part.partition("=")[::2] for part in rule.upper().split(";"))
+    limits = {name for name in parts if name.startswith("BY")}
+    if not limits or (
+        limits == {"BYDAY"}
+        and parts.get("FREQ") != "DAILY"  # every 7 days, on another weekday
+        and not any(map(str.isdigit, parts["BYDAY"]))
+    ):
+        return True
+    endless = ";".join(
+        f"{name}={value}"
+        for name, value in parts.items()
+        if name not in ("UNTIL", "COUNT")
+    )
+    shifted = start.replace(
+        tzinfo=None, year=start.year + (9_599 - start.year) // 400 * 400
+    )
+    try:
+        return next(iter(rrulestr(endless, dtstart=shifted)), None) is not None
+    except IndexError:  # dateutil, for the 9th Monday of a month
+        return False
+
+
 class _GuardedRule:
     """Stands in for a dateutil rule inside recurring_ical_events.
 
@@ -117,7 +187,7 @@ class _GuardedRule:
     """
 
     def __init__(
-        self, build: Callable[[], Any] | None, until: Any, guard: ExpansionGuard
+        self, build: Callable[[], Any], until: Any, guard: ExpansionGuard
     ) -> None:
         self._build = build
         self.until = until
@@ -128,61 +198,73 @@ class _GuardedRule:
     ) -> list[datetime]:
         """Like dateutil's ``between(inc=True)``, but it always ends."""
         guard = self._guard
-        if self._build is None:
-            guard.omit_rule()
-            return []
         found: list[datetime] = []
-        try:
-            for step, start in enumerate(self._build()):
-                if start > before:
+        for step, start in enumerate(self._build()):
+            if start > before:
+                break
+            if step >= MAX_RULE_STEPS:
+                guard.omit_rule()
+                return []
+            if guard.out_of_time():
+                return []
+            if start >= after:
+                if len(found) == guard.per_event:
+                    guard.cut_event()
                     break
-                if step >= MAX_RULE_STEPS:
-                    guard.omit_rule()
-                    return []
-                if step % _CPU_CHECK_STEPS == 0 and guard.out_of_time():
-                    return []
-                if start >= after:
-                    if len(found) == guard.per_event:
-                        guard.cut_event()
-                        break
-                    found.append(start)
-        except ValueError:  # dateutil: a combination that can never match
-            guard.omit_rule()
-            return []
+                found.append(start)
         return found
 
 
-def _guarded_series(guard: ExpansionGuard) -> type[Series]:
+def _guarded_series(guard: ExpansionGuard) -> Callable[[Sequence[Any]], Any]:
     """The library's Series, with its rules and its output under ``guard``."""
 
     class GuardedRules(Series.RecurrenceRules):
         def rrulestr(self, rule_string: str) -> Any:
-            if not _is_safe_rule(rule_string):
-                return _GuardedRule(None, None, guard)
+            if guard.out_of_time():
+                return _GuardedRule(list, None, guard)
             parse: Callable[[str], Any] = super().rrulestr
-            # Built here too: the library catches the ValueError of a bad UNTIL,
-            # repairs the rule and calls again.
-            until = parse(rule_string).until
-            return _GuardedRule(lambda: parse(rule_string), until, guard)
+            if _is_safe_rule(rule_string):
+                # Built here too: the library catches the ValueError of a bad UNTIL,
+                # repairs the rule and calls again.
+                until = parse(rule_string).until
+                if _can_match(rule_string, self.start):  # type: ignore[arg-type]
+                    return _GuardedRule(lambda: parse(rule_string), until, guard)
+            guard.omit_rule()
+            return _GuardedRule(list, None, guard)
 
     class GuardedSeries(Series):
         RecurrenceRules = GuardedRules
 
-        def between(self, span_start: Any, span_stop: Any) -> Generator[Occurrence]:
+    class DeferredSeries:
+        """All components with one UID. Nothing is computed before its turn comes."""
+
+        def __init__(self, components: Sequence[Any]) -> None:
+            self._components = components
+            self.recurs = len(components) > 1 or components[0].has_recurrence_rules()
+
+        def between(self, start: Any, stop: Any) -> Generator[Occurrence]:
             if guard.out_of_time():
                 return
-            for occurrence in super().between(span_start, span_stop):
-                if not guard.admit():
-                    return
-                yield occurrence
+            try:
+                for occurrence in GuardedSeries(self._components).between(start, stop):
+                    if guard.out_of_time() or not guard.admit():
+                        return
+                    yield occurrence
+            except Exception as exc:  # one bad event must not hide the others
+                logger.debug("Event omitted (%s)", type(exc).__name__)
+                guard.omit_event()
 
-    return GuardedSeries
+    return DeferredSeries
 
 
 def expand_events(
     calendar: Calendar, start: datetime, end: datetime, guard: ExpansionGuard
 ) -> list[Component]:
-    """Every event occurrence between ``start`` and ``end``, within the guard's limits."""
-    events = ComponentsWithName("VEVENT", series=_guarded_series(guard))
+    """Every event occurrence between ``start`` and ``end``, within the guard's limits.
+
+    Single events come first, so that recurring ones cannot use up their time.
+    """
+    events = ComponentsWithName("VEVENT", series=_guarded_series(guard))  # type: ignore[arg-type]
     query = recurring_ical_events.of(calendar, components=[events])
+    query.series.sort(key=lambda series: series.recurs)  # type: ignore[attr-defined]
     return list(query.between(start, end))

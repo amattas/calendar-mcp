@@ -3,6 +3,9 @@
 import base64
 import gzip
 import io
+import itertools
+import json
+import signal
 import threading
 import time
 from contextlib import contextmanager
@@ -486,6 +489,10 @@ class _FeedHandler(BaseHTTPRequestHandler):
     def serve_plain(self):
         self._send(b"X" * (MAX_FEED_BYTES + 1))
 
+    def serve_many_events(self):
+        event = GOOD_FEED[GOOD_FEED.index(b"BEGIN:VEVENT") : -len("END:VCALENDAR\r\n")]
+        self._send(GOOD_FEED.replace(event, event * 3))
+
     def serve_gzip(self):
         body = gzip.compress(b"X" * (MAX_FEED_BYTES * 100))
         assert len(body) < MAX_FEED_BYTES
@@ -559,6 +566,7 @@ def loaded_feed(monkeypatch, feed_server):
     """A service whose one feed has loaded GOOD_FEED once, under small limits."""
     monkeypatch.setenv("ICAL_MAX_FEED_BYTES", str(MAX_FEED_BYTES))
     monkeypatch.setenv("ICAL_FETCH_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("ICAL_MAX_FEED_EVENTS", "2")
     url = f"http://user:pw@127.0.0.1:{feed_server.server_port}/feed"
     service = MultiCalendarService([{"url": url, "name": "Work"}])
     [feed] = service.feeds.values()
@@ -573,6 +581,7 @@ def loaded_feed(monkeypatch, feed_server):
         ("/plain", "ICAL_MAX_FEED_BYTES"),
         ("/gzip", "ICAL_MAX_FEED_BYTES"),
         ("/redirect-to-oversize", "ICAL_MAX_FEED_BYTES"),
+        ("/many-events", "ICAL_MAX_FEED_EVENTS"),
         ("/redirect-loop", "redirects"),
         ("/drip-body", "timed out"),
         ("/drip-headers", "timed out"),
@@ -691,45 +700,143 @@ def _vevent(uid, start, *lines):
     )
 
 
-def _service_with(*vevents):
+def _calendar(*components):
+    return "\r\n".join(
+        ["BEGIN:VCALENDAR", "VERSION:2.0", *components, "END:VCALENDAR", ""]
+    ).encode()
+
+
+def _service_with(*components):
     service = MultiCalendarService([])
     service.stop()
     feed = CalendarFeed("https://example.com/test.ics", "Test")
-    feed.calendar = Calendar.from_ical(
-        "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", *vevents, "END:VCALENDAR", ""])
-    )
+    feed.load(_calendar(*components), service.max_feed_events)
     service.feeds[feed.id] = feed
     return service
 
 
+class _CpuLimitExceeded(BaseException):
+    """Not an Exception, so nothing under test can swallow it."""
+
+
+@contextmanager
+def _cpu_limit(seconds):
+    def stop(*_):
+        raise _CpuLimitExceeded
+
+    previous = signal.signal(signal.SIGVTALRM, stop)
+    signal.setitimer(signal.ITIMER_VIRTUAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+        signal.signal(signal.SIGVTALRM, previous)
+
+
 ONCE = _vevent("once", "DTSTART:20260103T100000Z")
 _0_TO_59 = ",".join(map(str, range(60)))
+_FLOOD = ",".join(["2"] * 900)
+_DATES = ",".join(f"2026{i // 1000 % 9 + 1:02}{i % 28 + 1:02}T{i % 24:02}0000Z"
+                  for i in range(100_000))  # fmt: skip
+_zone_ids = itertools.count()
+_HOSTILE_START = "DTSTART:20260101T000000Z"
+
+
+def _hostile(*lines, start=_HOSTILE_START):
+    return [_vevent("hostile", start, *lines)]
+
+
+def _zone(rule, start="19700101T000000"):
+    """A two-part time zone and 30 events in it.
+
+    Its ID is new each time: icalendar caches custom zones for the whole process.
+    """
+    tzid = f"Hostile-{next(_zone_ids)}"
+    parts = [
+        line
+        for part, offsets in (("STANDARD", (2, 1)), ("DAYLIGHT", (1, 2)))
+        for line in (
+            f"BEGIN:{part}", f"DTSTART:{start}", f"RRULE:{rule}",
+            f"TZOFFSETFROM:+0{offsets[0]}00", f"TZOFFSETTO:+0{offsets[1]}00",
+            f"END:{part}",
+        )
+    ]  # fmt: skip
+    return [
+        "BEGIN:VTIMEZONE", f"TZID:{tzid}", *parts, "END:VTIMEZONE",
+        *(_vevent(f"z{i}", f"DTSTART;TZID={tzid}:20260102T10{i:02}00")
+          for i in range(30)),
+    ]  # fmt: skip
 
 
 @pytest.mark.parametrize(
-    ("rule", "start", "kept", "warning"),
+    ("components", "kept", "warning"),
     [
-        ("FREQ=MINUTELY", "20260101T000000Z", 50, "first 50"),
-        ("FREQ=SECONDLY", "20000101T000000Z", 0, "omitted"),
-        ("FREQ=DAILY;INTERVAL=0;BYMONTH=2", "20260101T000000Z", 0, "omitted"),
-        ("FREQ=SECONDLY;BYSETPOS=5", "20260101T000000Z", 0, "omitted"),
+        # Cut while expanding: every step of these rules produces an occurrence.
+        (_hostile("RRULE:FREQ=MINUTELY"), 50, "first 50"),
         (
-            f"FREQ=DAILY;BYHOUR=0,1,2;BYMINUTE={_0_TO_59};BYSECOND={_0_TO_59}",
-            "20260101T000000Z",
+            _hostile("RRULE:FREQ=SECONDLY", start="DTSTART:20000101T000000Z"),
             0,
             "omitted",
         ),
+        ([_vevent(f"h{i}", "DTSTART:19700101T000000Z", "RRULE:FREQ=DAILY")
+          for i in range(2000)], 0, "time limit"),
+        # Refused when the feed is loaded.
+        *(
+            (_hostile(f"RRULE:{rule}"), 0, "omitted")
+            for rule in (
+                "FREQ=DAILY;INTERVAL=0;BYMONTH=2",
+                "FREQ=SECONDLY;BYSETPOS=5",
+                f"FREQ=DAILY;BYHOUR=0,1,2;BYMINUTE={_0_TO_59};BYSECOND={_0_TO_59}",
+                "FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30;BYHOUR=3;BYMINUTE=3;BYSECOND=3",
+                "FREQ=MINUTELY;INTERVAL=7;BYMONTH=2;BYMONTHDAY=30;BYHOUR=3",
+                "FREQ=HOURLY;BYMONTH=2;BYMONTHDAY=30",
+                "FREQ=SECONDLY;COUNT=999999999999",
+                "FREQ=DAILY;BYSETPOS=" + ",".join(map(str, range(1, 32))),
+            )
+        ),
+        (_hostile("RRULE:FREQ=DAILY", f"EXDATE:{_DATES}"), 0, "omitted"),
+        (_hostile(f"RDATE:{_DATES}"), 0, "omitted"),
+        (_hostile(*["RRULE:FREQ=DAILY"] * 11), 0, "omitted"),
+        # Repeated values are dropped, then the position can never match.
+        *(
+            (_hostile(f"RRULE:FREQ={rule};BYSETPOS={_FLOOD}"), 0, "omitted")
+            for rule in (
+                "DAILY",
+                "WEEKLY;BYDAY=MO",
+                "MONTHLY;BYMONTHDAY=1",
+                "YEARLY;BYMONTH=1;BYMONTHDAY=1",
+            )
+        ),
+        (
+            _hostile(*["RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30"] * 10) * 10,
+            0,
+            "omitted",
+        ),
+        (_hostile("DURATION:P900000D", "RRULE:FREQ=DAILY"), 0, "omitted"),
+        # dateutil raises IndexError; the first occurrence is kept.
+        (_hostile("RRULE:FREQ=MONTHLY;BYDAY=9MO", start="DTSTART:20260102T100000Z"), 1,
+         "omitted"),
+        (_hostile(*["ATTENDEE:mailto:a@example.com"] * 100_000), 0, "attendee"),
+        (_zone("FREQ=SECONDLY"), 0, "time zone"),
+        (_zone("FREQ=YEARLY;INTERVAL=0"), 0, "time zone"),
+        (_zone("FREQ=YEARLY;BYMONTHDAY=1,2,3,4,5,6,7,8", "00010101T000000"), 0,
+         "time zone"),
     ],
-    ids=["minutely", "secondly-since-2000", "interval-0", "never-matches", "time-set"],
-)
-def test_hostile_rule_is_cut_short_and_reported(
-    monkeypatch, rule, start, kept, warning
-):
+    ids=[
+        "minutely", "secondly-since-2000", "2000-rules-since-1970", "interval-0",
+        "sub-daily-setpos", "time-set", "secondly-feb-30", "minutely-feb-30",
+        "hourly-feb-30", "huge-count", "long-setpos-list", "exdates", "rdates",
+        "many-rules", "daily-setpos-flood", "weekly-setpos-flood",
+        "monthly-setpos-flood", "yearly-setpos-flood", "100-rules-feb-30",
+        "huge-duration", "ninth-monday", "attendees", "zone-secondly", "zone-interval-0",
+        "zone-year-1",
+    ],
+)  # fmt: skip
+def test_hostile_feed_is_cheap_and_reported(monkeypatch, components, kept, warning):
     monkeypatch.setenv("ICAL_MAX_OCCURRENCES_PER_EVENT", "50")
-    hostile = _vevent("hostile", f"DTSTART:{start}", f"RRULE:{rule}")
-    service = _service_with(hostile, ONCE)
-
-    result = service.get_events_between_resource("2026-01-02", "2026-01-04")
+    with _cpu_limit(5):
+        service = _service_with(*components, ONCE)
+        result = service.get_events_between_resource("2026-01-02", "2026-01-04")
 
     summaries = [event["summary"] for event in result["events"]]
     assert summaries.count("once") == 1  # the other events of the feed survive
@@ -756,6 +863,130 @@ def test_feed_wide_expansion_limits(monkeypatch, limit):
     assert result["truncated"] is True
 
 
+OUTLOOK_ZONE = """BEGIN:VTIMEZONE
+TZID:Customized Time Zone
+BEGIN:STANDARD
+DTSTART:16010101T020000
+TZOFFSETFROM:-0400
+TZOFFSETTO:-0500
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:16010101T020000
+TZOFFSETFROM:-0500
+TZOFFSETTO:-0400
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3
+END:DAYLIGHT
+END:VTIMEZONE"""
+
+
+def test_ordinary_feed_is_read_as_the_libraries_read_it():
+    """The load filter and the guarded expansion change nothing, and add no flag."""
+    zone = "TZID=America/New_York"
+    outlook = 'TZID="Customized Time Zone"'
+    components = [
+        "X-WR-CALNAME:Work\\, mostly",
+        "X-PUBLISHED-TTL:PT1H",
+        _vevent("custom-zone", f"DTSTART;{outlook}:20260112T090000",
+                f"DTEND;{outlook}:20260112T100000",
+                "RRULE:FREQ=MONTHLY;BYDAY=2MO;UNTIL=20270101"),
+        OUTLOOK_ZONE.replace("\n", "\r\n"),
+        _vevent("dst", f"DTSTART;{zone}:20251020T090000",
+                f"DTEND;{zone}:20251020T093000",
+                "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20260131T000000",
+                f"EXDATE;{zone}:20260107T090000"),
+        _vevent("moved", "DTSTART:20260101T080000Z", "RRULE:FREQ=DAILY;COUNT=10"),
+        _vevent("moved", "DTSTART:20260105T120000Z", "RECURRENCE-ID:20260104T080000Z"),
+        _vevent("all-day", "DTSTART;VALUE=DATE:20200110", "RRULE:FREQ=YEARLY"),
+        _vevent("rdate", "DTSTART:20251201T080000Z", "RDATE:20260110T080000Z"),
+        _vevent("hourly", "DTSTART:20260108T090000Z",
+                "RRULE:FREQ=HOURLY;INTERVAL=5;COUNT=9"),
+        _vevent("last-workday", "DTSTART:20251231T090000Z",
+                "RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1"),
+        _vevent("text", "DTSTART:20260108T090000Z", "DURATION:PT30M",
+                "DESCRIPTION;LANGUAGE=en:Line one\\nline two\\, with", "  a fold",
+                'ATTENDEE;CN="Doe: Jane";ROLE=CHAIR:mailto:jane@example.com',
+                "ATTENDEE:mailto:joe@example.com", "ORGANIZER;CN=Bo:mailto:bo@x.org",
+                "LOCATION:Room 1\\; east", "STATUS:TENTATIVE", "CATEGORIES:A\\,B,C",
+                "BEGIN:VALARM", "TRIGGER:-PT5M", "DESCRIPTION:alarm", "END:VALARM"),
+    ]  # fmt: skip
+    service = _service_with(*components)
+    [feed] = service.feeds.values()
+    start, end = datetime(2025, 12, 1, tzinfo=UTC), datetime(2026, 2, 1, tzinfo=UTC)
+    unfiltered = Calendar.from_ical(_calendar(*components))
+
+    def key(event):
+        return event["summary"], event["start"]
+
+    expected = [
+        service._event_to_dict(event, feed)
+        for event in recurring_ical_events.of(unfiltered).between(start, end)
+    ]
+    result = service.get_events_between_resource("2025-12-01", "2026-02-01")
+
+    assert sorted(result["events"], key=key) == sorted(expected, key=key)
+    assert len({event["summary"] for event in expected}) == 8
+    assert feed.calendar["X-WR-CALNAME"] == unfiltered["X-WR-CALNAME"]
+    assert not {"truncated", "warnings"} & result.keys()
+
+
+def _in_days(days):
+    return f"DTSTART:{datetime.now(UTC) + timedelta(days=days):%Y%m%dT%H%M%SZ}"
+
+
+def test_long_text_is_cut_with_a_marker():
+    """Once when the feed is loaded, so nothing copies the whole text again."""
+    service = _service_with(
+        _vevent("long", _HOSTILE_START, "DESCRIPTION:" + "\\n" * 100_000)
+    )
+    [event] = service.get_events_between_resource("2026-01-01", "2026-01-02")["events"]
+    assert event["description"].endswith("\n... [truncated]")
+    assert len(event["description"]) < 10_000
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda s: s.get_week_events_resource(),
+        lambda s: s.get_today_events_resource(),
+        lambda s: s.get_upcoming_events_resource(),
+        lambda s: s.search_events_resource("big"),
+        lambda s: s.get_conflicts_resource(),
+        lambda s: s.analyze_conflicts_for_mcp("7"),
+    ],
+    ids=["dict", "today", "upcoming", "search", "conflicts", "analyze"],
+)
+def test_result_text_is_bounded(monkeypatch, call):
+    monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", "50000")
+    now = datetime.now(UTC)
+    # Overlapping, in this week and today whatever the time and the weekday.
+    times = (f"DTSTART:{now - timedelta(days=1):%Y%m%dT%H%M%SZ}",
+             f"DTEND:{now + timedelta(days=1):%Y%m%dT%H%M%SZ}")  # fmt: skip
+    text = "x" * 4000
+    service = _service_with(
+        *(_vevent(f"big{i}{text}", *times, f"DESCRIPTION:{text}") for i in range(20)),
+        *(_vevent(f"big{i}{text}", _in_days(1), "RRULE:FREQ=DAILY;COUNT=2")
+          for i in range(20, 40)),
+    )  # fmt: skip
+    result = call(service)
+    notice = result[-1] if isinstance(result, list) else result
+    assert notice["truncated"] is True
+    assert "ICAL_MAX_RESULT_CHARS" in notice["warnings"][0]
+    assert 5_000 < len(json.dumps(result)) < 60_000
+
+
+def test_large_feed_does_not_crowd_out_the_others(monkeypatch):
+    monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", "50000")
+    service = _service_with(
+        _vevent("m", _HOSTILE_START, "RRULE:FREQ=MINUTELY", "LOCATION:" + "x" * 5000)
+    )
+    other = CalendarFeed("https://example.com/other.ics", "Other")
+    other.load(_calendar(ONCE), 10)
+    service.feeds[other.id] = other
+    result = service.get_events_between_resource("2026-01-02", "2026-01-04")
+    assert [e["summary"] for e in result["events"]].count("once") == 1
+
+
 def test_reversed_range_is_empty_and_not_flagged():
     service = _service_with(
         _vevent("moved", "DTSTART:20260101T080000Z", "RRULE:FREQ=DAILY"),
@@ -767,47 +998,6 @@ def test_reversed_range_is_empty_and_not_flagged():
         "events": [],
         "events_count": 0,
     }
-
-
-def test_expansion_within_limits_matches_the_library():
-    """Guarded expansion changes nothing for ordinary rules, and adds no flag."""
-    service = _service_with(
-        ONCE,
-        _vevent(
-            "dst",
-            "DTSTART;TZID=America/New_York:20251020T090000",
-            "DTEND;TZID=America/New_York:20251020T093000",
-            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20260131T000000",
-            "EXDATE;TZID=America/New_York:20260107T090000",
-        ),
-        _vevent("moved", "DTSTART:20260101T080000Z", "RRULE:FREQ=DAILY;COUNT=10"),
-        _vevent(
-            "moved",
-            "DTSTART:20260105T120000Z",
-            "RECURRENCE-ID:20260104T080000Z",
-        ),
-        _vevent("all-day", "DTSTART;VALUE=DATE:20200110", "RRULE:FREQ=YEARLY"),
-        _vevent("rdate", "DTSTART:20251201T080000Z", "RDATE:20260110T080000Z"),
-        _vevent(
-            "part-day",
-            "DTSTART:20260108T090000Z",
-            "RRULE:FREQ=MINUTELY;INTERVAL=20;BYHOUR=9,10;BYDAY=TH",
-        ),
-    )
-    [feed] = service.feeds.values()
-    start, end = datetime(2025, 12, 1, tzinfo=UTC), datetime(2026, 2, 1, tzinfo=UTC)
-    expected = sorted(
-        (str(e["SUMMARY"]), service._event_to_dict(e, feed)["start"])
-        for e in recurring_ical_events.of(feed.calendar).between(start, end)
-    )
-
-    result = service.get_events_between_resource("2025-12-01", "2026-02-01")
-
-    assert sorted((e["summary"], e["start"]) for e in result["events"]) == expected
-    assert {name for name, _ in expected} == {
-        "once", "dst", "moved", "all-day", "rdate", "part-day",
-    }  # fmt: skip
-    assert not {"truncated", "warnings"} & result.keys()
 
 
 @pytest.mark.parametrize(
