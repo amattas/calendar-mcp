@@ -60,7 +60,7 @@ python scripts/verify_auth.py --domain localhost:8080 --no-https
 - `ICAL_MAX_QUERY_DAYS` - Longest date range of one query (default: `366`)
 - `ICAL_MAX_OCCURRENCES_PER_EVENT` - Occurrences returned per recurring event and query (default: `2000`)
 - `ICAL_MAX_OCCURRENCES_PER_FEED` - Events returned per feed and query (default: `10000`)
-- `ICAL_MAX_RESULT_CHARS` - Size of the events in one result, as JSON in UTF-8 bytes (default: `300000`)
+- `ICAL_MAX_RESULT_CHARS` - Size of the events in one result, in bytes of JSON with all but ASCII escaped (default: `300000`)
 
 **HTTP Mode:**
 - `MCP_API_KEY` - API key for path authentication; required unless `HOST` is a loopback address (see [Authentication](#authentication))

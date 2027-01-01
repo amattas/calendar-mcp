@@ -17,6 +17,9 @@ Releases before 2.1.2 are described in their GitHub releases. `DECISIONS.md` has
 
 ### Changed
 
-- `ICAL_MAX_RESULT_CHARS` defaults to 300,000, so that a full response stays below the 1 MiB at which
-  the MCP client for Python aborts. Ask for shorter ranges, or for one feed, if results are truncated.
+- `ICAL_MAX_RESULT_CHARS` defaults to 300,000 and counts JSON in ASCII, so text in other scripts and
+  emoji count more. Every tool result is also measured before it is sent, and shortened above
+  1,000,000 bytes: the MCP client for Python aborts at 1 MiB when a call takes more than 15 seconds.
+  Ask for shorter ranges, or for one feed, if results are truncated.
+- python-dateutil has to be older than version 5: the check of custom time zones depends on it.
 - An event that cannot be read is left out with a warning. The query returns all others.

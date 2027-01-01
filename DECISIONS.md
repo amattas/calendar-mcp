@@ -152,7 +152,7 @@ implementation.
    an error above it), 2,000 occurrences per recurring event (`ICAL_MAX_OCCURRENCES_PER_EVENT`),
    10,000 events per feed (`ICAL_MAX_OCCURRENCES_PER_FEED`). Fixed: 500,000 steps per rule, 3 s CPU
    per feed, 1,440 times of day per rule, 10,000 overlapping pairs in conflict detection. One result
-   holds at most 300,000 bytes of events as JSON (`ICAL_MAX_RESULT_CHARS`), shared out so that
+   holds at most 300,000 bytes of events as JSON in ASCII (`ICAL_MAX_RESULT_CHARS`), shared out so that
    one feed cannot crowd out the others. What is cut is reported with `truncated` and `warnings`,
    never dropped silently.
 
@@ -191,13 +191,21 @@ properties and rule values per feed and in total, and reject feeds over the cap.
    at the first that does not fit. FastMCP converts a result to JSON and back twice and keeps it as
    text and as structured data, about 11 copies at the peak, so its memory follows this limit.
    Dropping one of the two forms would change what clients receive. The default is 300,000: the text
-   is JSON within JSON, up to twice as long, so three times the limit is sent, and the MCP client for
-   Python aborts an event of the stream at 1 MiB.
+   is JSON within JSON, up to twice as long, so at most three times the limit is sent, and the MCP
+   client for Python aborts an event of the stream at 1 MiB. **The size is counted in ASCII.** The MCP
+   SDK has two encoders. A call by a current client that takes more than 15 seconds is answered with
+   an event from `json.dumps`, which writes an emoji as 12 bytes instead of 4, in both forms. Counted in
+   UTF-8, such a result was up to six times the limit, and failed only on a busy server.
+   **The finished result of every tool is measured too** (`response_limit.py`), in that longest form,
+   because the count leaves out warnings and depends on how the SDK writes: over 1,000,000 bytes its
+   lists are shortened, and a result without lists becomes an error.
 8. **Each load is measured**, as a second line for a kind of value whose weight is wrong: the growth of
    Python's count of allocated blocks and of the peak resident size, against what the cost allows plus
    300,000 blocks and 64 MiB. A feed over them is discarded and keeps its last good calendar. Both
    cover the whole process, hence the margins: no query runs during a load, but responses are encoded.
-   This is no bound on memory. It sees one feed at a time, so several feeds can each use the margin,
+   This is no bound on memory. The budget counts what calendars need, not what the C library keeps after
+   they are freed, and over many refreshes of large calendars that grew to 800 MB without a known
+   ceiling (`docs/configuration.md`). It sees one feed at a time, so several feeds can each use the margin,
    and the peak resident size only grows, so what a feed takes below an earlier peak is not seen.
 9. **Lost on purpose by writing values again:** any `RANGE` other than `THISANDFUTURE` (RFC 5545
    dropped `THISANDPRIOR`), events without a usable `DTSTART` or `RECURRENCE-ID`, single invalid
@@ -220,7 +228,8 @@ queries fail for all feeds. Owner decision: fix them and fail closed.
    dateutil built does not have exactly the observances written: offsets, dates and rules. This looks
    for no known mistake, so the next one refuses a feed instead of costing memory or failing queries.
    It reads private attributes of dateutil's zones; if they change, feeds with custom time zones are
-   refused and the tests fail. It takes at most 0.12 s for a feed that uses the whole limit, against
+   refused with a message that names python-dateutil, and the tests fail; its major version has an
+   upper bound for that reason. It took 0.12 to 0.16 s for a feed that uses the whole limit, against
    0.2 to 0.9 s for its parse. The parse itself is not bounded by it: for that the written lines have
    to be right.
 2. **No written line is more than one line for `str.splitlines()`,** the widest definition in use. This

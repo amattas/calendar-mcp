@@ -38,7 +38,7 @@ positive integer; anything else is ignored with a warning and the default applie
 | `ICAL_MAX_QUERY_DAYS`            | `366`      | Date range of one query                                  |
 | `ICAL_MAX_OCCURRENCES_PER_EVENT` | `2000`     | Occurrences returned for each recurring event, per query |
 | `ICAL_MAX_OCCURRENCES_PER_FEED`  | `10000`    | Events returned from each feed, per query or search      |
-| `ICAL_MAX_RESULT_CHARS`          | `300000`   | Size of the events in one result, as JSON in UTF-8 bytes |
+| `ICAL_MAX_RESULT_CHARS`          | `300000`   | Size of the events in one result, in bytes of JSON with all but ASCII escaped |
 
 **Feed downloads.** At most 5 redirects are followed. A feed that is too large, holds too many
 events, costs too much memory, is too slow or redirects too often is reported as an error and keeps its last good data;
@@ -104,6 +104,13 @@ this repository with 1 GiB and a quarter of a CPU, three ordinary feeds of 401,0
 refresh. That was measured with slightly lower weights than these; the hostile shapes were not repeated
 there.
 
+**These are figures for short runs. Resident memory grows when large calendars change at every
+refresh,** and no ceiling is known. In the same container, three feeds of about 350,000 together, with
+new content at each of 90 refreshes and 40 queries beside each, went from 480 MB after 10 rounds to
+801 MB (peak 843 MB of 1,024), more slowly towards the end. What Python holds did not grow in the same
+test on macOS: the C library keeps memory that is free. Watch the memory of the container if your
+feeds are large, and restart it if it gets close to its limit.
+
 **Credentials.** `https://user:password@host/...` sends Basic credentials to that scheme, host and
 port only. A redirect to any other, including from `http` to `https` on the same host, is followed
 without them: configure the final URL. A redirect whose `Location` is empty or holds credentials, a
@@ -161,13 +168,19 @@ query: a recurrence rule that needs more than 500,000 steps from its start to th
 reading events stops after 3 seconds of CPU time. Single events are read before recurring ones, so
 that limit cuts recurring events first. Conflict detection checks at most 10,000 overlapping pairs.
 
-`ICAL_MAX_RESULT_CHARS` holds about 420 of the events described above. Each feed has an equal share
+`ICAL_MAX_RESULT_CHARS` holds about 420 of the events described above, and fewer if their text is not
+ASCII: an accented letter counts 6 bytes, an emoji 12. Each feed has an equal share
 of it, and what small feeds leave goes to larger ones. Reading a feed stops at the first event that
 does not fit in its share: ask for a shorter range, or for one feed. The conflict tools see only the
 events that fit. The response itself is two to three times as large, because MCP sends the result as
-text and as structured data: at most about 900 KB with the default. The MCP client for Python gives up
-on a response over 1 MiB (`Server-sent event exceeded the 1048576 byte limit`), so raise the limit only
-for clients that accept more.
+text and as structured data. The MCP client for Python gives up on a server-sent event over 1 MiB
+(`Server-sent event exceeded the 1048576 byte limit`). Current clients get one when a call takes more
+than 15 seconds, which happens on a busy server; otherwise they get plain JSON without that limit.
+
+Every finished tool result is therefore measured as it would be sent in such an event. One over
+1,000,000 bytes is shortened, with `truncated` and a warning. The largest event in the tests, full
+results of each tool with the worst text, has 878,505 bytes. A higher `ICAL_MAX_RESULT_CHARS` raises
+this second limit too, to ten thirds of it, so raise it only for clients that accept more.
 
 An event that cannot be expanded or shown is left out and counted in the warnings; all others are
 returned.
