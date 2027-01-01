@@ -1,25 +1,42 @@
 """Service for fetching and caching multiple named iCalendar feeds"""
 
+import gc
 import hashlib
 import logging
+import weakref
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, datetime, timedelta
 from threading import Lock, Timer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import recurring_ical_events
+import icalendar
 import requests
 from dateutil import parser as date_parser
 from dateutil.tz import UTC
 from icalendar import Calendar, Component
 
-from ..log_redaction import (
-    MIN_URL_TOKEN_LENGTH,
-    register_secrets,
-    safe_url,
-    url_secrets,
-)
+from ..log_redaction import register_secrets, safe_url, url_secrets
+from . import expansion
 from .cache import CacheConfig, CacheTTL, cache_aside
+from .expansion import ExpansionGuard, expand_events
+from .feed_budget import (
+    BUDGET,
+    DEFAULT_MAX_FEED_COST,
+    DEFAULT_MAX_TOTAL_COST,
+    MemoryCheck,
+)
+from .feed_check import find_problem
+from .feed_fetch import (
+    DEFAULT_FETCH_TIMEOUT_SECONDS,
+    DEFAULT_MAX_FEED_BYTES,
+    FeedDownloader,
+    FeedFetchError,
+    FeedTimeoutError,
+)
+from .feed_filter import DEFAULT_MAX_FEED_EVENTS, filter_feed
+from .response_limit import MAX_RESPONSE_BYTES, ResponseLimit
+from .settings import positive_int_env
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -28,45 +45,130 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Part of every cache key. Raise it when a cached result must not be served by the
+# next release: v1 results held full feed URLs, with their tokens.
+CACHE_VERSION = "v2"
+
+# icalendar keeps the custom time zones of the feed being parsed in one place.
+_PARSE_LOCK = Lock()
+
 
 class CalendarFeed:
     """Represents a named calendar feed"""
 
     def __init__(self, url: str, name: str | None = None):
+        url = url.strip()
         # The URL carries a secret token: redact it from every log record from now
         # on (defence in depth; this module logs only safe_url(url)).
         register_secrets(*url_secrets(url))
         self.url = url
-        self.name = name or self._generate_name_from_url(url)
+        # Scheme and host: all that tool results and logs may show of the URL.
+        self.public_url = safe_url(url)
+        self.downloader = FeedDownloader(url)
         # MD5 used only for a short, stable identifier (not for security)
         self.id = hashlib.md5(url.encode(), usedforsecurity=False).hexdigest()[:8]
+        if name and "://" in name:
+            logger.warning("Feed %s: a URL is not usable as a feed name", self.id)
+            name = None
+        self.name = name or self._generated_name()
         self.calendar: Calendar | None = None
+        self.load_warnings: list[str] = []  # what the load filter left out
+        self.cost = 0  # of the calendar, see feed_filter
+        self._reservation: int | None = None  # of the calendar, see feed_budget
         self.last_fetch: datetime | None = None
         self.error: str | None = None
 
-    def _generate_name_from_url(self, url: str) -> str:
-        """Generate a default name from URL: first host label, plus a short path part.
+    def load(
+        self,
+        body: bytes,
+        max_events: int,
+        max_cost: int = DEFAULT_MAX_FEED_COST,
+        max_total_cost: int = DEFAULT_MAX_TOTAL_COST,
+    ) -> Calendar:
+        """Replace the calendar with a downloaded one; keep the old one on an error."""
+        filtered = filter_feed(body, max_events)
+        cost = filtered.cost
+        if cost > max_cost:
+            raise FeedFetchError(
+                f"cost {cost} is {cost - max_cost} over the limit of {max_cost} for "
+                "one feed (ICAL_MAX_FEED_COST)"
+            )
+        ticket = BUDGET.reserve(cost, max_total_cost, self._reservation)
+        calendar: Calendar | None = None
+        try:
+            with _PARSE_LOCK:
+                # Forgets the time zones of earlier feeds: icalendar would use the first
+                # zone it ever saw for every feed that has one of the same name.
+                icalendar.use_zoneinfo()  # type: ignore[no-untyped-call]
+                check = MemoryCheck()
+                calendar = Calendar.from_ical(filtered.text)
+                if check.exceeded(cost):
+                    raise FeedFetchError(
+                        f"used more memory than its cost of {cost} allows; the new "
+                        "copy was discarded"
+                    )
+                if problem := find_problem(calendar, filtered):
+                    raise FeedFetchError(
+                        f"was not read as it was written, {problem}; the new copy was "
+                        "discarded"
+                    )
+        except BaseException:
+            # Free it before its budget. The error keeps this frame, and what it holds.
+            if calendar is not None:
+                discarded = weakref.ref(calendar)
+                calendar = None
+                if discarded() is not None:
+                    gc.collect()
+            BUDGET.release(ticket)
+            raise
+        self._replace(calendar, filtered.warnings, cost, ticket)
+        return calendar
 
-        The name is logged and returned to MCP clients, so it never comes from the
-        netloc (which carries ``user:password@``) and never includes a path segment
-        long enough to be a token (MIN_URL_TOKEN_LENGTH, as for log redaction).
+    def state_warnings(self) -> list[str]:
+        """Why a query of this feed may miss events, whatever it asks for."""
+        if self.calendar is None:
+            return [
+                f"not loaded ({self.error or 'not fetched yet'}), events are missing"
+            ]
+        stale = (
+            [f"the last refresh failed ({self.error}), the events are older"]
+            if self.error
+            else []
+        )
+        return stale + self.load_warnings
+
+    def unload(self) -> None:
+        self._replace(None, [], 0, None)
+
+    def _replace(
+        self,
+        calendar: Calendar | None,
+        warnings: list[str],
+        cost: int,
+        reservation: int | None,
+    ) -> None:
+        """Free the old calendar, then its budget.
+
+        Both are for the caller to serialize: a query must not hold the old calendar.
+        """
+        previous = weakref.ref(self.calendar) if self.calendar is not None else None
+        self.calendar, self.load_warnings, self.cost = calendar, warnings, cost
+        if previous is not None and previous() is not None:
+            gc.collect()  # a reference cycle keeps it alive
+        BUDGET.release(self._reservation)
+        self._reservation = reservation
+
+    def _generated_name(self) -> str:
+        """A default name: the URL's host and the feed ID.
+
+        The name is logged and returned to MCP clients. The path and the query can
+        hold a token of any length, so no part of them is used.
         """
         try:
-            parts = urlsplit(url)
-            host = parts.hostname or ""  # lowercased, no userinfo, no port
+            host = urlsplit(self.url).hostname  # no userinfo, no port
         except ValueError:
-            return "calendar"
-        domain = host.removeprefix("www.").split(".")[0]
-        if not domain:
-            return "calendar"
-        segment = parts.path.strip("/").split("/")[-1]
-        if (
-            segment
-            and not segment.endswith(".ics")
-            and len(segment) < MIN_URL_TOKEN_LENGTH
-        ):
-            return f"{domain}-{segment}"
-        return domain
+            host = None
+        return f"{host or 'calendar'}-{self.id}"
 
 
 class MultiCalendarService:
@@ -90,8 +192,40 @@ class MultiCalendarService:
         self.refresh_interval = refresh_interval_minutes * 60  # Convert to seconds
         self._lock = Lock()
         self._refresh_timer: Timer | None = None
+        self._closed = False
         self.mcp = mcp
         self.cache = cache
+
+        # Limits on what a feed or a query may cost (docs/configuration.md)
+        self.max_feed_bytes = positive_int_env(
+            "ICAL_MAX_FEED_BYTES", DEFAULT_MAX_FEED_BYTES
+        )
+        self.fetch_timeout = positive_int_env(
+            "ICAL_FETCH_TIMEOUT_SECONDS", DEFAULT_FETCH_TIMEOUT_SECONDS
+        )
+        self.max_feed_events = positive_int_env(
+            "ICAL_MAX_FEED_EVENTS", DEFAULT_MAX_FEED_EVENTS
+        )
+        self.max_feed_cost = positive_int_env(
+            "ICAL_MAX_FEED_COST", DEFAULT_MAX_FEED_COST
+        )
+        self.max_total_cost = positive_int_env(
+            "ICAL_MAX_TOTAL_COST", DEFAULT_MAX_TOTAL_COST
+        )
+        self.max_query_days = positive_int_env(
+            "ICAL_MAX_QUERY_DAYS", expansion.DEFAULT_MAX_QUERY_DAYS
+        )
+        self.max_occurrences_per_event = positive_int_env(
+            "ICAL_MAX_OCCURRENCES_PER_EVENT",
+            expansion.DEFAULT_MAX_OCCURRENCES_PER_EVENT,
+        )
+        self.max_occurrences_per_feed = positive_int_env(
+            "ICAL_MAX_OCCURRENCES_PER_FEED",
+            expansion.DEFAULT_MAX_OCCURRENCES_PER_FEED,
+        )
+        self.max_result_chars = positive_int_env(
+            "ICAL_MAX_RESULT_CHARS", expansion.DEFAULT_MAX_RESULT_CHARS
+        )
 
         # Initialize feeds
         for config in feed_configs:
@@ -172,6 +306,8 @@ class MultiCalendarService:
         """Schedule the next automatic refresh"""
         if self._refresh_timer:
             self._refresh_timer.cancel()
+        if self._closed:
+            return
 
         self._refresh_timer = Timer(self.refresh_interval, self._auto_refresh)
         self._refresh_timer.daemon = True
@@ -228,21 +364,32 @@ class MultiCalendarService:
 
     def _refresh_single_calendar(self, feed: CalendarFeed) -> dict[str, Any]:
         """Refresh a single calendar"""
+        # One refresh at a time, whoever starts it: the budget has room for one.
         with self._lock:
             try:
                 # Scheme and host only: feed URLs carry secret tokens.
                 logger.info(
-                    "Fetching calendar '%s' from %s", feed.name, safe_url(feed.url)
+                    "Fetching calendar '%s' from %s", feed.name, feed.public_url
                 )
-                response = requests.get(
-                    feed.url, timeout=90
-                )  # Increased timeout for slow feeds
-                response.raise_for_status()
+                # Until this and the parse succeed, the last good calendar stays.
+                body = feed.downloader.fetch(self.max_feed_bytes, self.fetch_timeout)
 
-                calendar = Calendar.from_ical(response.content)
-                feed.calendar = calendar
+                if self._closed:
+                    raise FeedFetchError("the service was stopped")
+                calendar = feed.load(
+                    body, self.max_feed_events, self.max_feed_cost, self.max_total_cost
+                )
                 feed.last_fetch = datetime.now(UTC)
                 feed.error = None
+                logger.info(
+                    "Feed %s loaded: cost %d of at most %d, all calendars %d of at "
+                    "most %d",
+                    feed.id,
+                    feed.cost,
+                    self.max_feed_cost,
+                    BUDGET.held,
+                    self.max_total_cost,
+                )
 
                 event_count = sum(
                     1 for comp in calendar.walk() if comp.name == "VEVENT"
@@ -250,16 +397,17 @@ class MultiCalendarService:
 
                 return {
                     "status": "success",
-                    "feed_url": feed.url,
+                    "feed_url": feed.public_url,
                     "feed_name": feed.name,
                     "feed_id": feed.id,
                     "last_fetch": feed.last_fetch.isoformat(),
                     "event_count": event_count,
                     "calendar_name": str(calendar.get("X-WR-CALNAME", feed.name)),
                 }
-            except requests.exceptions.Timeout:
+            except requests.exceptions.Timeout, FeedTimeoutError:
                 error_msg = (
-                    f"Calendar feed '{feed.name}' timed out after 30 seconds.\n"
+                    f"Calendar feed '{feed.name}' timed out after "
+                    f"{self.fetch_timeout} seconds.\n"
                     "Possible issues:\n"
                     "  • The calendar server is slow or unresponsive\n"
                     "  • Network connectivity issues\n"
@@ -273,7 +421,7 @@ class MultiCalendarService:
                 feed.error = "Connection timeout"
                 return {
                     "status": "error",
-                    "feed_url": feed.url,
+                    "feed_url": feed.public_url,
                     "feed_name": feed.name,
                     "feed_id": feed.id,
                     "error": error_msg,
@@ -302,19 +450,22 @@ class MultiCalendarService:
                         "  • Restart the server after updating configuration"
                     )
                 else:
-                    error_msg = f"HTTP error {e.response.status_code} for calendar '{feed.name}': {e!s}"
+                    error_msg = (
+                        f"HTTP error {e.response.status_code} for calendar "
+                        f"'{feed.name}'."
+                    )
 
                 # Status only: requests' message ends with the full feed URL.
                 logger.error(
                     "HTTP error fetching feed '%s' from %s: status %s",
                     feed.name,
-                    safe_url(feed.url),
+                    feed.public_url,
                     getattr(e.response, "status_code", "unknown"),
                 )
-                feed.error = str(e)
+                feed.error = f"HTTP error {e.response.status_code}"
                 return {
                     "status": "error",
-                    "feed_url": feed.url,
+                    "feed_url": feed.public_url,
                     "feed_name": feed.name,
                     "feed_id": feed.id,
                     "error": error_msg,
@@ -323,24 +474,26 @@ class MultiCalendarService:
                     ),
                 }
             except Exception as e:
+                # Any other exception's text can quote the URL's path and query
+                # (requests) or the feed's content (the parser): its type only.
+                reason = str(e) if isinstance(e, FeedFetchError) else type(e).__name__
                 error_msg = (
-                    f"Failed to fetch calendar '{feed.name}': {e!s}\n"
+                    f"Failed to fetch calendar '{feed.name}': {reason}\n"
                     "To diagnose:\n"
                     "  • Use `list_calendar_feeds` to check feed status\n"
                     "  • Try removing and re-adding the feed\n"
                     "  • Verify the calendar URL format is correct"
                 )
-                # Type only: connection errors quote the URL's path and query.
                 logger.error(
                     "Failed to fetch calendar '%s' from %s (%s)",
                     feed.name,
-                    safe_url(feed.url),
-                    type(e).__name__,
+                    feed.public_url,
+                    reason,
                 )
-                feed.error = str(e)
+                feed.error = reason
                 return {
                     "status": "error",
-                    "feed_url": feed.url,
+                    "feed_url": feed.public_url,
                     "feed_name": feed.name,
                     "feed_id": feed.id,
                     "error": error_msg,
@@ -349,8 +502,19 @@ class MultiCalendarService:
                     ),
                 }
 
-    def _event_to_dict(self, event: Component, feed: CalendarFeed) -> dict[str, Any]:
-        """Convert an iCalendar event to a dictionary with feed information"""
+    def _event_to_dict(
+        self,
+        event: Component,
+        feed: CalendarFeed,
+        texts: dict[int, tuple[Any, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Convert an iCalendar event to a dictionary with feed information
+
+        The occurrences of an event hold the same property objects. With one ``texts``
+        for a whole query, their dictionaries share each text too.
+        """
+        if texts is None:
+            texts = {}
 
         def safe_str(value: Any) -> str | None:
             if value is None:
@@ -366,7 +530,8 @@ class MultiCalendarService:
                     return dt.isoformat()
                 else:
                     return dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
-            return str(value)
+            # The entry keeps the value alive, so that its id stays its own.
+            return texts.setdefault(id(value), (value, str(value)))[1]
 
         # Handle DTEND - if missing, try to use DURATION or default to 1 hour
         dtstart = event.get("DTSTART")
@@ -436,7 +601,7 @@ class MultiCalendarService:
             "attendees": [],
             "categories": [],
             "recurrence": safe_str(event.get("RRULE")),
-            "source_feed": feed.url,
+            "source_feed": feed.public_url,
             "source_feed_name": feed.name,
             "source_feed_id": feed.id,
         }
@@ -495,28 +660,34 @@ class MultiCalendarService:
 
         return None
 
-    @cache_aside(CacheConfig(ttl=CacheTTL.CALENDAR_EVENTS, key_prefix="ical:events"))
-    def get_events(
+    @cache_aside(
+        CacheConfig(
+            ttl=CacheTTL.CALENDAR_EVENTS,
+            key_prefix="ical:events",
+            version=CACHE_VERSION,
+        )
+    )
+    def query_events(
         self,
         start_date: str | date | None = None,
         end_date: str | date | None = None,
         feed_identifiers: list[str] | None = None,
-        limit: int | None = None,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
-        """Get events within a date range from specified feeds or all feeds, expanding recurring events
+    ) -> dict[str, Any]:
+        """Events in a date range, with recurring events expanded within the limits.
 
         Args:
             start_date: Start date (ISO format or YYYY-MM-DD)
             end_date: End date (ISO format or YYYY-MM-DD)
             feed_identifiers: Optional list of feed IDs or names to filter
-            limit: Maximum number of results to return (for pagination)
-            offset: Number of results to skip (for pagination)
 
         Returns:
-            List of event dictionaries
+            ``events``, sorted by start, and ``warnings``: what the limits left out.
+
+        Raises:
+            ValueError: unknown feed, invalid date, or a range over max_query_days
         """
-        events = []
+        events: list[dict[str, Any]] = []
+        warnings: list[str] = []
 
         # Validate feed identifiers if provided
         if feed_identifiers:
@@ -538,6 +709,16 @@ class MultiCalendarService:
         if end_dt is None:
             raise ValueError(f"Invalid end_date: {end_date!r}")
 
+        if end_dt - start_dt > timedelta(days=self.max_query_days):
+            raise ValueError(
+                f"Date range of {(end_dt - start_dt).days} days exceeds the maximum "
+                f"of {self.max_query_days} days (ICAL_MAX_QUERY_DAYS). "
+                "Split the query into shorter ranges."
+            )
+
+        if end_dt < start_dt:
+            return {"events": [], "warnings": []}
+
         # Determine which feeds to query
         feeds_to_query = []
         if feed_identifiers:
@@ -549,43 +730,115 @@ class MultiCalendarService:
             feeds_to_query = list(self.feeds.values())
 
         with self._lock:
-            for feed in feeds_to_query:
-                if not feed.calendar:
-                    continue
-
+            warnings += self._unloaded(feeds_to_query)
+            for feed, guard in self._guarded(feeds_to_query):
+                feed_warnings = feed.state_warnings()
+                components: Iterable[Component] = ()
                 try:
-                    # Use recurring_ical_events to expand recurring events
-                    # This will give us individual occurrences instead of just the RRULE
-                    expanded_events = recurring_ical_events.of(feed.calendar).between(
-                        start_dt, end_dt
-                    )
-
-                    for event in expanded_events:
-                        event_dict = self._event_to_dict(event, feed)
-                        events.append(event_dict)
-
+                    # This gives individual occurrences instead of just the RRULE
+                    if feed.calendar:
+                        components = expand_events(
+                            feed.calendar, start_dt, end_dt, guard
+                        )
                 except Exception as e:
                     logger.warning(
-                        f"Failed to expand recurring events for feed {feed.name}: {e}"
+                        "Failed to expand recurring events for feed %s (%s)",
+                        feed.name,
+                        type(e).__name__,
                     )
-                    # Fallback to non-recurring event processing
-                    for component in feed.calendar.walk():
-                        if component.name == "VEVENT":
-                            event_start = component.get("DTSTART")
-                            if event_start and hasattr(event_start, "dt"):
-                                event_dt = self._normalize_datetime(event_start.dt)
+                    feed_warnings.append(
+                        "recurring events could not be expanded; only the first "
+                        "occurrence of each is considered"
+                    )
+                    components = self._starting_between(feed, start_dt, end_dt, guard)
+                texts: dict[int, tuple[Any, str]] = {}
+                for component in components:
+                    event = guard.attempt(self._event_to_dict, component, feed, texts)
+                    if event is None:
+                        continue
+                    if not guard.admit_event(event):
+                        break
+                    events.append(event)
 
-                                # Apply date filters
-                                if start_dt and event_dt and event_dt < start_dt:
-                                    continue
-                                if end_dt and event_dt and event_dt > end_dt:
-                                    continue
+                feed_warnings += guard.warnings()
+                warnings += self._feed_warnings(feed, feed_warnings)
 
-                            event_dict = self._event_to_dict(component, feed)
-                            events.append(event_dict)
+        self._sort(events, feeds_to_query)
+        return {"events": events, "warnings": warnings}
 
-        # Sort by start date
-        events.sort(key=lambda x: x.get("start") or "")
+    def _guard(self, max_size: int) -> ExpansionGuard:
+        return ExpansionGuard(
+            self.max_occurrences_per_event, self.max_occurrences_per_feed, max_size
+        )
+
+    def _guarded(
+        self, feeds: list[CalendarFeed]
+    ) -> Iterator[tuple[CalendarFeed, ExpansionGuard]]:
+        """The loaded feeds of a query, each with its limits.
+
+        Each feed has a share of the result, so a large or hostile one cannot crowd out
+        the others. What a feed leaves of its share goes to the feeds after it: small
+        feeds come first.
+        """
+        loaded = sorted((f for f in feeds if f.calendar), key=lambda f: f.cost)
+        room = self.max_result_chars
+        for position, feed in enumerate(loaded):
+            guard = self._guard(room // (len(loaded) - position))
+            yield feed, guard
+            room -= guard.size
+
+    @staticmethod
+    def _sort(events: list[dict[str, Any]], feeds: list[CalendarFeed]) -> None:
+        """By start, and events that start together in the order of the feeds."""
+        order = {feed.id: position for position, feed in enumerate(feeds)}
+        events.sort(key=lambda x: (x["start"] or "", order[x["source_feed_id"]]))
+
+    def _start(self, event: Component) -> datetime:
+        dtstart: Any = event["DTSTART"]
+        start = self._normalize_datetime(dtstart.dt)
+        if start is None:
+            raise ValueError("no start")
+        return start
+
+    def _starting_between(
+        self, feed: CalendarFeed, start: datetime, end: datetime, guard: ExpansionGuard
+    ) -> list[Component]:
+        """The events of a feed by their own start, without their recurrences."""
+        found: list[Component] = []
+        for component in feed.calendar.walk("VEVENT") if feed.calendar else ():
+            event_dt = guard.attempt(self._start, component)
+            if event_dt is None or not start <= event_dt <= end:
+                continue
+            if guard.out_of_time() or not guard.admit():
+                break
+            found.append(component)
+        return found
+
+    def get_events(
+        self,
+        start_date: str | date | None = None,
+        end_date: str | date | None = None,
+        feed_identifiers: list[str] | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """The events of ``query_events``, paginated, without its warnings
+
+        Args:
+            start_date: Start date (ISO format or YYYY-MM-DD)
+            end_date: End date (ISO format or YYYY-MM-DD)
+            feed_identifiers: Optional list of feed IDs or names to filter
+            limit: Maximum number of results to return (for pagination)
+            offset: Number of results to skip (for pagination)
+
+        Returns:
+            List of event dictionaries
+        """
+        events: list[dict[str, Any]] = self.query_events(
+            start_date=start_date,
+            end_date=end_date,
+            feed_identifiers=feed_identifiers,
+        )["events"]
 
         # Apply pagination
         if limit is not None:
@@ -596,25 +849,53 @@ class MultiCalendarService:
 
         return events
 
+    @staticmethod
+    def _feed_warnings(feed: CalendarFeed, warnings: list[str]) -> list[str]:
+        return [f"Feed '{feed.name}': {'; '.join(warnings)}"] if warnings else []
+
+    def _unloaded(self, feeds: list[CalendarFeed]) -> list[str]:
+        """A warning for each feed of a query that has no events to offer."""
+        return [
+            warning
+            for feed in feeds
+            if feed.calendar is None
+            for warning in self._feed_warnings(feed, feed.state_warnings())
+        ]
+
+    @staticmethod
+    def _truncation(warnings: list[str]) -> dict[str, Any]:
+        """The fields that mark a tool result as incomplete; none if it is complete."""
+        return {"truncated": True, "warnings": warnings} if warnings else {}
+
     def get_today_events(
         self, feed_identifiers: list[str] | None = None
     ) -> list[dict[str, Any]]:
-        """Get events for today from specified feeds or all feeds"""
+        """Get events for today from specified feeds or all feeds
+
+        If a limit cut the result, the last item is not an event but the notice
+        ``{"truncated": True, "warnings": [...]}``: a bare list has no other place.
+        """
         today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         tomorrow = today + timedelta(days=1)
 
-        return self.get_events(
+        found = self.query_events(
             start_date=today.isoformat(),
             end_date=tomorrow.isoformat(),
             feed_identifiers=feed_identifiers,
         )
+        notice = self._truncation(found["warnings"])
+        return [*found["events"], notice] if notice else list(found["events"])
 
     def get_upcoming_events(
         self, count: int = 10, feed_identifiers: list[str] | None = None
     ) -> list[dict[str, Any]]:
-        """Get upcoming events from specified feeds or all feeds"""
+        """Get upcoming events from specified feeds or all feeds
+
+        Ends with a notice if a limit cut the result, as ``get_today_events`` does.
+        """
         now = datetime.now(UTC)
-        future_events = []
+        future_events: list[tuple[datetime, Component, CalendarFeed]] = []
+        warnings: list[str] = []
 
         feeds_to_query = []
         if feed_identifiers:
@@ -626,30 +907,55 @@ class MultiCalendarService:
             feeds_to_query = list(self.feeds.values())
 
         with self._lock:
+            warnings += self._unloaded(feeds_to_query)
             for feed in feeds_to_query:
                 if not feed.calendar:
                     continue
 
-                for component in feed.calendar.walk():
-                    if component.name == "VEVENT":
-                        event_start = component.get("DTSTART")
-                        if event_start and hasattr(event_start, "dt"):
-                            event_dt = self._normalize_datetime(event_start.dt)
-                            if event_dt and event_dt >= now:
-                                event_dict = self._event_to_dict(component, feed)
-                                future_events.append((event_dt, event_dict))
+                guard = self._guard(self.max_result_chars)
+                for component in feed.calendar.walk("VEVENT"):
+                    if guard.out_of_time():
+                        break
+                    event_dt = guard.attempt(self._start, component)
+                    if event_dt and event_dt >= now:
+                        future_events.append((event_dt, component, feed))
+                warnings += self._feed_warnings(
+                    feed, feed.state_warnings() + guard.warnings()
+                )
 
-        # Sort by start date and return requested count
-        future_events.sort(key=lambda x: x[0])
-        return [event for _, event in future_events[:count]]
+            # Sort by start date; only the requested ones are converted
+            future_events.sort(key=lambda x: x[0])
+            guard = self._guard(self.max_result_chars)
+            events: list[dict[str, Any]] = []
+            for _, component, feed in future_events:
+                if len(events) >= count or guard.out_of_time():
+                    break
+                event = guard.attempt(self._event_to_dict, component, feed, None)
+                if event is None:
+                    continue
+                if not guard.admit_event(event):
+                    break
+                events.append(event)
 
-    @cache_aside(CacheConfig(ttl=CacheTTL.CALENDAR_EVENTS, key_prefix="ical:search"))
-    def search_events(
+        notice = self._truncation(warnings + guard.warnings())
+        return [*events, notice] if notice else events
+
+    @cache_aside(
+        CacheConfig(
+            ttl=CacheTTL.CALENDAR_EVENTS,
+            key_prefix="ical:search",
+            version=CACHE_VERSION,
+        )
+    )
+    def query_search(
         self, query: str, feed_identifiers: list[str] | None = None
-    ) -> list[dict[str, Any]]:
-        """Search events by title, description, location, or feed name"""
+    ) -> dict[str, Any]:
+        """Search events by title, description, location, or feed name
+
+        Returns ``events``, sorted by start, and ``warnings``, as ``query_events``.
+        """
         if not query:
-            return []
+            return {"events": [], "warnings": []}
 
         query_lower = query.lower()
         # Also handle common variations
@@ -685,35 +991,47 @@ class MultiCalendarService:
         else:
             feeds_to_query = list(self.feeds.values())
 
+        warnings: list[str] = []
         with self._lock:
-            for feed in feeds_to_query:
-                if not feed.calendar:
-                    continue
-
+            warnings += self._unloaded(feeds_to_query)
+            for feed, guard in self._guarded(feeds_to_query):
                 # Also check if query matches feed name (for cross-feed search)
                 feed_name_matches = any(
                     var in feed.name.lower() for var in query_variations
                 )
 
-                for component in feed.calendar.walk():
-                    if component.name == "VEVENT":
-                        summary = str(component.get("SUMMARY", "")).lower()
-                        description = str(component.get("DESCRIPTION", "")).lower()
-                        location = str(component.get("LOCATION", "")).lower()
-
-                        # Check if any variation matches
-                        matches = any(
-                            var in summary or var in description or var in location
-                            for var in query_variations
+                for component in feed.calendar.walk("VEVENT") if feed.calendar else ():
+                    if guard.out_of_time():
+                        break
+                    # Include all events of a matching feed, or with matching text
+                    if feed_name_matches or any(
+                        var in str(component.get(name, "")).lower()
+                        for name in ("SUMMARY", "DESCRIPTION", "LOCATION")
+                        for var in query_variations
+                    ):
+                        event = guard.attempt(
+                            self._event_to_dict, component, feed, None
                         )
+                        if event is None:
+                            continue
+                        if not guard.admit() or not guard.admit_event(event):
+                            break
+                        matching_events.append(event)
+                warnings += self._feed_warnings(
+                    feed, feed.state_warnings() + guard.warnings()
+                )
 
-                        # Include all events from matching feed names or matching event content
-                        if matches or feed_name_matches:
-                            event_dict = self._event_to_dict(component, feed)
-                            matching_events.append(event_dict)
+        self._sort(matching_events, feeds_to_query)
+        return {"events": matching_events, "warnings": warnings}
 
-        matching_events.sort(key=lambda x: x.get("start") or "")
-        return matching_events
+    def search_events(
+        self, query: str, feed_identifiers: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """The events of ``query_search``, without its warnings"""
+        events: list[dict[str, Any]] = self.query_search(
+            query, feed_identifiers=feed_identifiers
+        )["events"]
+        return events
 
     def get_event_by_uid(
         self, uid: str, feed_identifier: str | None = None
@@ -741,7 +1059,11 @@ class MultiCalendarService:
 
         return None
 
-    @cache_aside(CacheConfig(ttl=CacheTTL.CALENDAR_INFO, key_prefix="ical:info"))
+    @cache_aside(
+        CacheConfig(
+            ttl=CacheTTL.CALENDAR_INFO, key_prefix="ical:info", version=CACHE_VERSION
+        )
+    )
     def get_calendar_info(self) -> dict[str, Any]:
         """Get information about all cached calendars"""
         info: dict[str, Any] = {
@@ -780,7 +1102,7 @@ class MultiCalendarService:
                             if hasattr(feed.calendar, "get")
                             else "UTC"
                         ),
-                        "feed_url": feed.url,
+                        "feed_url": feed.public_url,
                         "event_count": event_count,
                         "last_fetch": (
                             feed.last_fetch.isoformat() if feed.last_fetch else None
@@ -790,7 +1112,7 @@ class MultiCalendarService:
                     }
                 else:
                     feed_info = {
-                        "feed_url": feed.url,
+                        "feed_url": feed.public_url,
                         "feed_name": feed.name,
                         "feed_id": feed.id,
                         "status": "not_loaded" if not feed.error else "error",
@@ -813,7 +1135,7 @@ class MultiCalendarService:
             feed_entry = {
                 "id": feed.id,
                 "name": feed.name,
-                "url": feed.url,
+                "url": feed.public_url,
                 "status": (
                     "loaded"
                     if feed.calendar
@@ -837,11 +1159,31 @@ class MultiCalendarService:
             self._refresh_timer.cancel()
             self._refresh_timer = None
 
+    def close(self) -> None:
+        """Stop for good and free the calendars, for a service that is replaced.
+
+        Waits for a refresh or query in progress. Tools stay registered until the next
+        service registers its own, so dropping the service alone would free nothing.
+        """
+        self._closed = True
+        self.stop()
+        with self._lock:
+            for feed in self.feeds.values():
+                feed.unload()
+
     def _register_mcp_tools(self) -> None:
         """Register MCP tools for this service"""
         mcp = self.mcp
         if mcp is None:
             return
+        # A service replaces another one when the configuration changes.
+        mcp.middleware[:] = [
+            each for each in mcp.middleware if not isinstance(each, ResponseLimit)
+        ]
+        # An operator who raises the limit has raised the one of the clients too.
+        mcp.add_middleware(
+            ResponseLimit(max(MAX_RESPONSE_BYTES, self.max_result_chars * 10 // 3))
+        )
         # Register tool methods with MCP
         # NOTE: Getter tools commented out - use resources instead for read-only data
         # Resources provide: calendar-info, today-events, upcoming-events
@@ -909,7 +1251,7 @@ None required
             description=f"""Get all calendar events happening today across all configured feeds (cached for {CacheTTL.CALENDAR_EVENTS // 60} minutes).
 
 ## Returns
-• List of today's events
+• List of today's events (if a limit cut it, the last item is a notice with `truncated` and `warnings`)
 • Event times and durations
 • Event locations and descriptions
 • Feed source for each event
@@ -991,7 +1333,9 @@ All events for the specified date
   - Call `get_calendar_feeds` to see available feed names
 
 ## Returns
-All events between the specified dates
+All events between the specified dates, for a range of at most {self.max_query_days} days
+(a longer one is an error). If a limit cut the result, `truncated` is true and
+`warnings` says what is missing
 
 ## Use Cases
 • Get events for a custom date range
@@ -1059,17 +1403,18 @@ Events matching the search query in:
         # Tools for constant values (for LLM discovery)
         mcp.tool(
             name="get_calendar_feeds",
-            description="""Get list of configured calendar feed names and URLs.
+            description="""Get list of configured calendar feeds.
 
 ## Returns
-• Feed names
-• Feed URLs
-• Feed configuration details
+• Feed names and IDs (use either as the `feed` parameter of other tools)
+• Feed URLs as scheme and host only (the full URL holds a secret token and is never returned)
+• Event count and last update time of each feed
+• Cost of each feed (a measure of its memory), the total and the limits; a feed over a limit is not loaded and has an `error`
 
 ## Use Cases
 • See available feeds before filtering
 • Get feed names for other tool parameters
-• Check feed URLs for removal""",
+• See which provider hosts each feed""",
             title="Calendar Feeds",
             annotations={"title": "Calendar Feeds"},
         )(self.get_feeds_list_resource)
@@ -1241,11 +1586,16 @@ Events matching the search query in:
             # If calendar_name is provided, pass it as a list of identifiers
             feed_identifiers = [calendar_name] if calendar_name else None
 
-            events = self.get_events(
+            found = self.query_events(
                 start_date=start, end_date=end, feed_identifiers=feed_identifiers
             )
 
-            return {"events": events, "count": len(events)}
+            events = found["events"]
+            return {
+                "events": events,
+                "count": len(events),
+                **self._truncation(found["warnings"]),
+            }
         except Exception as e:
             logger.error(f"Error getting events: {e}")
             return {"error": str(e)}
@@ -1294,12 +1644,18 @@ Events matching the search query in:
             target_date = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=UTC)
             next_day = target_date + timedelta(days=1)
             feed_identifiers = [feed] if feed else None
-            events = self.get_events(
+            found = self.query_events(
                 start_date=target_date.isoformat(),
                 end_date=next_day.isoformat(),
                 feed_identifiers=feed_identifiers,
             )
-            result = {"date": date, "events": events, "events_count": len(events)}
+            events = found["events"]
+            result = {
+                "date": date,
+                "events": events,
+                "events_count": len(events),
+                **self._truncation(found["warnings"]),
+            }
             if feed:
                 result["feed"] = feed
             return result
@@ -1315,16 +1671,18 @@ Events matching the search query in:
             start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=UTC)
             end = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=UTC)
             feed_identifiers = [feed] if feed else None
-            events = self.get_events(
+            found = self.query_events(
                 start_date=start.isoformat(),
                 end_date=end.isoformat(),
                 feed_identifiers=feed_identifiers,
             )
+            events = found["events"]
             result = {
                 "start_date": start_date,
                 "end_date": end_date,
                 "events": events,
                 "events_count": len(events),
+                **self._truncation(found["warnings"]),
             }
             if feed:
                 result["feed"] = feed
@@ -1344,16 +1702,18 @@ Events matching the search query in:
             # Get events for the next 30 days
             end = start + timedelta(days=30)
             feed_identifiers = [feed] if feed else None
-            events = self.get_events(
+            found = self.query_events(
                 start_date=start.isoformat(),
                 end_date=end.isoformat(),
                 feed_identifiers=feed_identifiers,
             )
+            events = found["events"]
             result = {
                 "after_date": date,
                 "events": events,
                 "events_count": len(events),
                 "note": "Shows events for 30 days after the specified date",
+                **self._truncation(found["warnings"]),
             }
             if feed:
                 result["feed"] = feed
@@ -1368,8 +1728,14 @@ Events matching the search query in:
         """Resource for searching calendar events, optionally filtered by feed"""
         try:
             feed_identifiers = [feed] if feed else None
-            events = self.search_events(query, feed_identifiers=feed_identifiers)
-            result = {"query": query, "events": events, "events_count": len(events)}
+            found = self.query_search(query, feed_identifiers=feed_identifiers)
+            events = found["events"]
+            result = {
+                "query": query,
+                "events": events,
+                "events_count": len(events),
+                **self._truncation(found["warnings"]),
+            }
             if feed:
                 result["feed"] = feed
             return result
@@ -1432,23 +1798,29 @@ Events matching the search query in:
         """Resource providing list of configured calendar feeds"""
         feeds_list = []
         for feed_id, feed in self.feeds.items():
+            calendar = feed.calendar
             feeds_list.append(
                 {
                     "name": feed.name,
                     "id": feed_id,
-                    "url": feed.url,
-                    "event_count": (
-                        len(list(feed.calendar.walk())) if feed.calendar else 0
-                    ),
+                    "url": feed.public_url,
+                    "event_count": (len(calendar.walk("VEVENT")) if calendar else 0),
+                    "cost": feed.cost,
                     "last_updated": (
                         feed.last_fetch.isoformat() if feed.last_fetch else None
                     ),
+                    "error": feed.error,
                 }
             )
 
         return {
             "feeds": feeds_list,
             "feed_count": len(feeds_list),
+            "cost": {
+                "total": BUDGET.held,
+                "max_total": self.max_total_cost,
+                "max_per_feed": self.max_feed_cost,
+            },
             "usage": "Use feed name in ical://feed/{feed_name}/events to get events from a specific feed",
         }
 
@@ -1461,15 +1833,17 @@ Events matching the search query in:
         # Get end of week (Sunday)
         end_of_week = start_of_week + timedelta(days=7)
 
-        events = self.get_events(
+        found = self.query_events(
             start_date=start_of_week.isoformat(), end_date=end_of_week.isoformat()
         )
 
+        events = found["events"]
         return {
             "week_start": start_of_week.isoformat(),
             "week_end": end_of_week.isoformat(),
             "events": events,
             "events_count": len(events),
+            **self._truncation(found["warnings"]),
         }
 
     def get_month_events_resource(self) -> dict[str, Any]:
@@ -1483,16 +1857,18 @@ Events matching the search query in:
         else:
             end_of_month = start_of_month.replace(month=now.month + 1)
 
-        events = self.get_events(
+        found = self.query_events(
             start_date=start_of_month.isoformat(), end_date=end_of_month.isoformat()
         )
 
+        events = found["events"]
         return {
             "month": now.strftime("%B %Y"),
             "month_start": start_of_month.isoformat(),
             "month_end": end_of_month.isoformat(),
             "events": events,
             "events_count": len(events),
+            **self._truncation(found["warnings"]),
         }
 
     def get_tomorrow_events_resource(self) -> dict[str, Any]:
@@ -1501,14 +1877,16 @@ Events matching the search query in:
         tomorrow = today + timedelta(days=1)
         day_after = tomorrow + timedelta(days=1)
 
-        events = self.get_events(
+        found = self.query_events(
             start_date=tomorrow.isoformat(), end_date=day_after.isoformat()
         )
 
+        events = found["events"]
         return {
             "date": tomorrow.date().isoformat(),
             "events": events,
             "events_count": len(events),
+            **self._truncation(found["warnings"]),
         }
 
     def get_conflicts_resource(self, include_all_day: bool = False) -> dict[str, Any]:
@@ -1520,71 +1898,104 @@ Events matching the search query in:
         now = datetime.now(UTC)
         week_later = now + timedelta(days=7)
 
-        events = self.get_events(
+        found = self.query_events(
             start_date=now.isoformat(), end_date=week_later.isoformat()
         )
 
-        conflicts = []
-        for i, event1 in enumerate(events):
-            # Check if event1 is all-day
+        def describe(
+            event1: dict[str, Any], event2: dict[str, Any]
+        ) -> dict[str, Any] | None:
             is_all_day1 = self._is_all_day_event(event1)
-            if not include_all_day and is_all_day1:
-                continue  # Skip all-day events if not included
+            is_all_day2 = self._is_all_day_event(event2)
+            # Skip if both are all-day events (they don't really conflict)
+            if is_all_day1 and is_all_day2:
+                return None
 
-            for event2 in events[i + 1 :]:
-                # Check if event2 is all-day
-                is_all_day2 = self._is_all_day_event(event2)
-                if not include_all_day and is_all_day2:
-                    continue  # Skip all-day events if not included
+            return {
+                "event1": {
+                    "summary": event1.get("summary"),
+                    "start": event1.get("start"),
+                    "end": event1.get("end"),
+                    "all_day": is_all_day1,
+                },
+                "event2": {
+                    "summary": event2.get("summary"),
+                    "start": event2.get("start"),
+                    "end": event2.get("end"),
+                    "all_day": is_all_day2,
+                },
+                "conflict_type": (
+                    "all_day_overlap"
+                    if (is_all_day1 or is_all_day2)
+                    else "time_overlap"
+                ),
+            }
 
-                # Skip if both are all-day events (they don't really conflict)
-                if is_all_day1 and is_all_day2:
-                    continue
-
-                # Check if events overlap
-                start1 = self._normalize_datetime(event1.get("start"))
-                end1 = self._normalize_datetime(event1.get("end"))
-                start2 = self._normalize_datetime(event2.get("start"))
-                end2 = self._normalize_datetime(event2.get("end"))
-
-                # Check for overlap
-                if (
-                    start1
-                    and end1
-                    and start2
-                    and end2
-                    and start1 < end2
-                    and end1 > start2
-                ):
-                    conflicts.append(
-                        {
-                            "event1": {
-                                "summary": event1.get("summary"),
-                                "start": event1.get("start"),
-                                "end": event1.get("end"),
-                                "all_day": is_all_day1,
-                            },
-                            "event2": {
-                                "summary": event2.get("summary"),
-                                "start": event2.get("start"),
-                                "end": event2.get("end"),
-                                "all_day": is_all_day2,
-                            },
-                            "conflict_type": (
-                                "all_day_overlap"
-                                if (is_all_day1 or is_all_day2)
-                                else "time_overlap"
-                            ),
-                        }
-                    )
-
+        conflicts, warnings = self._collect_conflicts(found, include_all_day, describe)
         return {
             "period": f"{now.date().isoformat()} to {week_later.date().isoformat()}",
             "conflicts": conflicts,
             "conflict_count": len(conflicts),
             "include_all_day": include_all_day,
             "note": "All-day events excluded from conflicts by default. Set include_all_day=true to include them.",
+            **self._truncation(warnings),
         }
+
+    def _collect_conflicts(
+        self,
+        found: dict[str, Any],
+        include_all_day: bool,
+        describe: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None],
+        copies: int = 1,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """What ``describe`` returns for each overlapping pair, and the warnings.
+
+        ``found`` is a ``query_events`` result. Its events are sorted by start, so the
+        search for an event ends at the first one that starts after it is over. Busy
+        calendars can still overlap quadratically: at most MAX_CONFLICT_PAIRS pairs are
+        looked at, and the search ends when ``copies`` of the conflicts fill the result.
+        """
+        spans = []
+        for event in found["events"]:
+            start = self._normalize_datetime(event.get("start"))
+            end = self._normalize_datetime(event.get("end"))
+            if start is None or end is None:
+                continue
+            if include_all_day or not self._is_all_day_event(event):
+                spans.append((start, end, event))
+
+        def overlapping() -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+            for i, (start1, end1, event1) in enumerate(spans):
+                for j in range(i + 1, len(spans)):
+                    start2, end2, event2 = spans[j]
+                    if start2 >= end1:
+                        break
+                    if start1 < end2:
+                        yield event1, event2
+
+        limit = expansion.MAX_CONFLICT_PAIRS
+        warnings = list(found["warnings"])
+        conflicts: list[dict[str, Any]] = []
+        size = 0
+        for count, pair in enumerate(overlapping()):
+            if count == limit:
+                warnings.append(
+                    f"More than {limit} overlapping pairs of events: only the first "
+                    f"{limit} were checked for conflicts"
+                )
+                break
+            conflict = describe(*pair)
+            if conflict is None:
+                continue
+            size += copies * expansion.json_size(conflict)
+            if size > self.max_result_chars:
+                warnings.append(
+                    "some conflicts were left out, the result is too large "
+                    "(ICAL_MAX_RESULT_CHARS)"
+                )
+                break
+            conflicts.append(conflict)
+        return conflicts, warnings
 
     def analyze_calendar_conflicts(
         self,
@@ -1608,47 +2019,43 @@ Events matching the search query in:
         now = datetime.now(UTC)
         end_date = now + timedelta(days=days_ahead)
 
-        events = self.get_events(
+        found = self.query_events(
             start_date=now.isoformat(), end_date=end_date.isoformat()
         )
 
-        conflicts = []
+        events = found["events"]
 
-        for i, event1 in enumerate(events):
-            # Check if event1 is all-day
+        def describe(
+            event1: dict[str, Any], event2: dict[str, Any]
+        ) -> dict[str, Any] | None:
             is_all_day1 = self._is_all_day_event(event1)
-            if not include_all_day and is_all_day1:
-                continue
+            is_all_day2 = self._is_all_day_event(event2)
+            # Skip if both are all-day events
+            if is_all_day1 and is_all_day2:
+                return None
 
-            for event2 in events[i + 1 :]:
-                # Check if event2 is all-day
-                is_all_day2 = self._is_all_day_event(event2)
-                if not include_all_day and is_all_day2:
-                    continue
+            # Check for overlap
+            conflict_info = self._analyze_event_overlap(
+                event1, event2, is_all_day1, is_all_day2
+            )
+            if (
+                conflict_info is None
+                or conflict_info["overlap_minutes"] < min_overlap_minutes
+            ):
+                return None
 
-                # Skip if both are all-day events
-                if is_all_day1 and is_all_day2:
-                    continue
+            # Add severity level
+            severity = self._determine_conflict_severity(conflict_info, event1, event2)
+            conflict_info["severity"] = severity
+            # Filter by severity threshold
+            if not self._meets_severity_threshold(severity, severity_threshold):
+                return None
+            return conflict_info
 
-                # Check for overlap
-                conflict_info = self._analyze_event_overlap(
-                    event1, event2, is_all_day1, is_all_day2
-                )
-
-                if (
-                    conflict_info
-                    and conflict_info["overlap_minutes"] >= min_overlap_minutes
-                ):
-                    # Add severity level
-                    conflict_info["severity"] = self._determine_conflict_severity(
-                        conflict_info, event1, event2
-                    )
-
-                    # Filter by severity threshold
-                    if self._meets_severity_threshold(
-                        conflict_info["severity"], severity_threshold
-                    ):
-                        conflicts.append(conflict_info)
+        # Each conflict is listed twice: by time and by severity.
+        conflicts, warnings = self._collect_conflicts(
+            found, include_all_day, describe, copies=2
+        )
 
         # Group conflicts by severity
         conflicts_by_severity = {
@@ -1694,6 +2101,7 @@ Events matching the search query in:
             "recommendations": self._generate_conflict_recommendations(
                 conflicts_by_severity
             ),
+            **self._truncation(warnings),
         }
 
     def _analyze_event_overlap(

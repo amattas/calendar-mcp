@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "calendar-mcp"
-version = "2.1.1"
+version = "2.1.2"
 description = "MCP server for iCalendar feed management and event queries"
 requires-python = ">=3.14"
 dependencies = [
@@ -22,7 +22,7 @@ dependencies = [
     "urllib3>=2.8.0",
     "requests>=2.34.2", # CVE in extract_zipped_paths
     # Utilities
-    "python-dateutil>=2.8.0",
+    "python-dateutil>=2.8.0,<5", # feed_check.py reads private attributes, checked up to 4.0.0
     "python-dotenv>=1.2.4",
     # Cache: PostgreSQL (sync psycopg 3 + connection pool; binary wheel ships libpq)
     "psycopg[binary,pool]==3.3.9",

@@ -1,12 +1,13 @@
-"""Tests for src.log_redaction and for feed/database URL secrets in the logs.
+"""Tests for src.log_redaction and for feed/database URL secrets in logs and tools.
 
 The conftest fixture gives each test a redaction filter that knows no secret. Feed
-fetches never touch the network (requests.get is replaced) and every value here is a
+fetches never touch the network (requests.Session.send is replaced) and every value here is a
 throwaway generated per run.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import secrets
@@ -19,6 +20,10 @@ import pytest
 import requests
 
 from src import log_redaction, server
+from src.services.cache import Cache, MemoryBackend, cache_key_generator
+from src.services.ical import MultiCalendarService
+
+from .test_ical import _running_server
 
 SECRET = secrets.token_hex(16)
 R = "[REDACTED]"
@@ -189,12 +194,11 @@ def fresh_services(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         server._ical_service.stop()
 
 
-def _response(status: int) -> MagicMock:
-    response = MagicMock(status_code=status, content=ICAL)
-    if status >= 400:
-        response.raise_for_status.side_effect = requests.HTTPError(
-            f"{status} Client Error: Not Found for url: {FEED_URL}", response=response
-        )
+def _response(status: int) -> requests.Response:
+    """A real response: raise_for_status() quotes the URL as requests does."""
+    response = requests.Response()
+    response.status_code, response.reason, response.url = status, "Reason", FEED_URL
+    response.raw = io.BytesIO(ICAL)
     return response
 
 
@@ -234,7 +238,7 @@ def test_feed_url_secrets_never_logged(
     readable: tuple[str, ...],
 ) -> None:
     monkeypatch.setenv("ICAL_FEED_CONFIGS", config)
-    monkeypatch.setattr("src.services.ical.requests.get", fetch)
+    monkeypatch.setattr("requests.Session.send", fetch)
     caplog.set_level(logging.DEBUG)
     service = server.get_ical_service()
     if service is not None:
@@ -250,6 +254,158 @@ def test_feed_url_secrets_never_logged(
     for text in readable:
         assert text in caplog.text
     assert_no_markers(caplog.text)
+
+
+class _ToolCollector:
+    """Stands in for FastMCP: records every tool the service registers."""
+
+    def __init__(self) -> None:
+        self.tools: dict[str, Callable[..., Any]] = {}
+        self.middleware: list[Any] = []
+        self.add_middleware = self.middleware.append
+
+    def tool(self, *, name: str, **_: Any) -> Callable[..., Any]:
+        return lambda function: self.tools.setdefault(name, function)
+
+
+TOOL_ARGS: dict[str, dict[str, str]] = {
+    "get_events_on_date": {"date": "2024-01-01"},
+    "get_events_between_dates": {"start_date": "2024-01-01", "end_date": "2024-01-02"},
+    "get_events_after_date": {"date": "2024-01-01"},
+    "search_calendar_events": {"query": "Standup"},
+}
+
+
+@pytest.mark.parametrize(
+    ("fetch", "reason"),
+    [
+        (lambda *a, **k: _response(200), None),
+        (lambda *a, **k: _response(404), "404"),
+        (lambda *a, **k: _response(403), "403"),
+        (_connection_error, "ConnectionError"),
+    ],
+    ids=["success", "http-404", "http-403", "connection-error"],
+)
+def test_no_tool_returns_feed_url_secrets(
+    monkeypatch: pytest.MonkeyPatch, fetch: Callable[..., Any], reason: str | None
+) -> None:
+    monkeypatch.setattr("requests.Session.send", fetch)
+    collector = _ToolCollector()
+    service = MultiCalendarService(
+        json.loads(VALID_CONFIG),
+        mcp=collector,  # type: ignore[arg-type]
+    )
+    service.stop()
+
+    results = {
+        name: tool(**TOOL_ARGS.get(name, {})) for name, tool in collector.tools.items()
+    }
+
+    assert len(results) >= 14
+    for name, result in results.items():
+        assert_no_markers(f"{name}: {json.dumps(result)}")
+    # Still told apart by host, under the same keys as before.
+    origin = f"https://{FEED_HOST}"
+    [info] = results["get_calendar_info"]["feeds"]
+    assert info["feed_url"] == origin
+    assert results["get_calendar_feeds"]["feeds"][0]["url"] == origin
+    if reason is None:
+        assert results["search_calendar_events"]["events"][0]["source_feed"] == origin
+    else:
+        assert reason in info["error"]
+
+
+@pytest.mark.parametrize(
+    ("old_key", "call"),
+    [
+        (
+            cache_key_generator("ical:info", "v1"),
+            lambda s: s.get_calendar_info_resource(),
+        ),
+        (
+            cache_key_generator("ical:search", "v1", "Standup", feed_identifiers=None),
+            lambda s: s.search_events_resource("Standup"),
+        ),
+        (
+            cache_key_generator(
+                "ical:events",
+                "v1",
+                start_date="2024-01-01T00:00:00+00:00",
+                end_date="2024-01-02T00:00:00+00:00",
+                feed_identifiers=None,
+            ),
+            lambda s: s.get_events_on_date_resource("2024-01-01"),
+        ),
+    ],
+    ids=["info", "search", "events"],
+)
+def test_entries_cached_by_older_versions_are_not_served(
+    monkeypatch: pytest.MonkeyPatch, old_key: str, call: Callable[..., Any]
+) -> None:
+    """Releases before 2.1.2 cached results that hold the full feed URL."""
+    monkeypatch.setattr("requests.Session.send", lambda *a, **k: _response(200))
+    cache = Cache(MemoryBackend())
+    cache.set(old_key, [{"source_feed": FEED_URL}])
+    service = MultiCalendarService(json.loads(VALID_CONFIG), cache=cache)
+    service.stop()
+    assert_no_markers(json.dumps(call(service)))
+
+
+# Too short to be registered for redaction, so nothing but the code keeps them out.
+SHORT = tuple(f"{letter}k{secrets.token_hex(4)}" for letter in "abc")
+
+
+@pytest.mark.parametrize(
+    ("config", "location"),
+    [
+        ('[{{"url": "{origin}/feed/{a}"}}]', None),
+        ('[{{"url": "{origin}/feed?key={a}"}}]', None),
+        ('[{{"url": "{origin}/feed?key={a}", "name": "{origin}/feed?key={a}"}}]', None),
+        ("{origin}/feed/{a}?x={b}", None),
+        ("{origin}/feed?x={a}&y=2,{b}=3,{c}", None),
+        ('[{{"url": "http://{a}:{b}@{host}/feed/{c}"}}]', None),
+        ('[{{"url": "{origin}/feed"}}]', "/malformed-headers/{a}?key={b}"),
+        ('[{{"url": "{origin}/feed"}}]', "http://{a}:{b}@{host}/good"),
+    ],
+    ids=[
+        "path", "query", "url-as-name", "bare-url", "bare-url-with-delimiter",
+        "userinfo", "redirect", "redirect-userinfo",
+    ],
+)  # fmt: skip
+def test_short_url_tokens_reach_no_tool_and_no_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fresh_services: None,
+    config: str,
+    location: str | None,
+) -> None:
+    """A real fetch whose reply makes urllib3 log the URL, with every level on."""
+    collector = _ToolCollector()
+    monkeypatch.setattr(server, "mcp", collector)
+    caplog.set_level(logging.DEBUG)
+    for name in ("urllib3", "urllib3.connection", "urllib3.connectionpool"):
+        caplog.set_level(logging.DEBUG, logger=name)
+    with _running_server() as feed_server:
+        host = f"127.0.0.1:{feed_server.server_port}"
+        values = dict(
+            zip("abc", SHORT, strict=True), host=host, origin=f"http://{host}"
+        )
+        feed_server.route = "/redirect" if location else "/malformed-headers"
+        feed_server.location = location.format(**values) if location else None
+        monkeypatch.setenv("ICAL_FEED_CONFIGS", config.format(**values))
+        service = server.get_ical_service()
+        assert service is not None
+        service.stop()
+        results = {
+            name: tool(**TOOL_ARGS.get(name, {}))
+            for name, tool in collector.tools.items()
+        }
+
+    assert {record.name for record in caplog.records} >= {"urllib3.connectionpool"}
+    assert len(service.feeds) == 1
+    exposed = (json.dumps(results) + caplog.text).casefold()
+    for token in SHORT:
+        assert token not in exposed
 
 
 def test_service_init_failure_logs_no_url(
@@ -295,17 +451,17 @@ PW_PARTS = (
 
 
 @pytest.mark.parametrize(
-    ("url", "name"),
+    ("url", "host"),
     [
-        (f"https://{USER}:{PW_PARTS[0]}@cal.invalid/x.ics", "cal"),
-        (f"https://{USER}:{'.'.join(PW_PARTS)}@cal.invalid/x.ics", "cal"),
-        (f"https://{USER}@cal.invalid:8443/x.ics", "cal"),
+        (f"https://{USER}:{PW_PARTS[0]}@cal.invalid/x.ics", "cal.invalid"),
+        (f"https://{USER}:{'.'.join(PW_PARTS)}@cal.invalid/x.ics", "cal.invalid"),
+        (f"https://{USER}@cal.invalid:8443/x.ics", "cal.invalid"),
         (
             f"https://{USER}:{PW_PARTS[0]}%40{PW_PARTS[1]}@www.cal.invalid/team",
-            "cal-team",
+            "www.cal.invalid",
         ),
-        (f"https://{USER.upper()}:{PW_PARTS[0]}@CAL.invalid/x.ics", "cal"),
-        (f"https://cal.invalid/feeds/{TOKEN}", "cal"),
+        (f"https://{USER.upper()}:{PW_PARTS[0]}@CAL.invalid/x.ics", "cal.invalid"),
+        (f"https://cal.invalid/feeds/{TOKEN}", "cal.invalid"),
         ("not a url", "calendar"),
     ],
     ids=[
@@ -323,16 +479,16 @@ def test_generated_feed_name_carries_no_url_secret(
     caplog: pytest.LogCaptureFixture,
     fresh_services: None,
     url: str,
-    name: str,
+    host: str,
 ) -> None:
     monkeypatch.setenv("ICAL_FEED_CONFIGS", json.dumps([{"url": url}]))
-    monkeypatch.setattr("src.services.ical.requests.get", _connection_error)
+    monkeypatch.setattr("requests.Session.send", _connection_error)
     caplog.set_level(logging.DEBUG)
     service = server.get_ical_service()
     assert service is not None
     # The name MCP clients see (list_feeds, event source_feed_name) and the logs.
     [feed] = service.list_feeds()
-    assert feed["name"] == name
+    assert feed["name"] == f"{host}-{feed['id']}"
     exposed = (feed["name"] + caplog.text).casefold()
     for fragment in (USER, *PW_PARTS, TOKEN):
         assert fragment.casefold() not in exposed
