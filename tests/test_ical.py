@@ -1178,9 +1178,12 @@ def test_measured_limit_holds_when_the_estimate_fails(
     )
     assert notice["truncated"] is True
     assert "too large for one response" in notice["warnings"][-1]
+    assert "Totals" in notice["warnings"][-1]
     shown = sent[items] if items else sent[:-1]
     assert shown and all("truncated" not in item for item in shown)
     assert count is None or sent[count] == len(shown)
+    if "summary" in sent:  # of all conflicts, as its warning says
+        assert sent["summary"]["total_conflicts"] > len(shown)
     assert 250_000 < largest < 1_002_000
 
 

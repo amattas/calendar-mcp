@@ -24,7 +24,10 @@ _COUNTS = (
     ("count", "events"),
     ("conflict_count", "conflicts"),
 )
-_WARNING = "the result was shortened, it is too large for one response"
+_WARNING = (
+    "the result is too large for one response: its lists are not complete. Totals, such "
+    "as total_conflicts, include what was left out"
+)
 
 
 def wire_size(result: ToolResult) -> int:
