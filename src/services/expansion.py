@@ -6,8 +6,8 @@ that walk very long (``FREQ=SECONDLY`` since 2000) or its result huge.
 ``expand_events`` bounds the work and the result per feed, and says what it left out
 instead of dropping it silently.
 
-The size of a result is measured as JSON in UTF-8, as it is sent, and collecting stops at
-the first event that does not fit. Nothing larger is ever built.
+The size of a result is measured as JSON in ASCII, the longest form in which it is sent,
+and collecting stops at the first event that does not fit. Nothing larger is ever built.
 
 These limits are checked between steps, so they hold only while each step is cheap.
 ``feed_filter`` guarantees that when the feed is loaded, by refusing other rules.
@@ -34,9 +34,10 @@ DEFAULT_MAX_QUERY_DAYS = 366
 DEFAULT_MAX_OCCURRENCES_PER_EVENT = 2_000
 DEFAULT_MAX_OCCURRENCES_PER_FEED = 10_000
 # The events or conflicts of one tool result, as json_size counts them. It is sent twice,
-# as structured content and as text, which is JSON within JSON and up to twice as long.
-# So three times this, and little else, has to stay below the 1 MiB at which the MCP
-# client for Python aborts an event of the stream.
+# as structured content and as text, which is JSON within JSON and up to twice as long:
+# at most three times this. The MCP client for Python aborts at 1 MiB, but only if the
+# answer is a server-sent event, which the SDK sends once a call has taken 15 seconds.
+# Warnings and the like are not counted; response_limit measures the finished result.
 DEFAULT_MAX_RESULT_CHARS = 300_000
 # Occurrences walked from DTSTART to the end of the range, per rule: about a year of
 # a per-minute rule, 57 years of an hourly one.
@@ -131,8 +132,9 @@ class ExpansionGuard:
 
 
 def json_size(value: Any) -> int:
-    """The bytes a value takes in a result: as JSON, in UTF-8."""
-    return len(json.dumps(value, ensure_ascii=False).encode())
+    """The bytes a value takes in a result: as JSON, with all but ASCII escaped. The SDK
+    writes events like that, so an emoji takes 12 bytes there and not 4."""
+    return len(json.dumps(value))
 
 
 def _is_safe_rule(rule: str) -> bool:

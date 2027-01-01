@@ -1,5 +1,6 @@
 """Unit tests for iCalendar service"""
 
+import asyncio
 import base64
 import gzip
 import io
@@ -14,17 +15,20 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 import recurring_ical_events
 import requests
-from fastmcp import FastMCP
+from fastmcp import Client, FastMCP
+from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.server.middleware import Middleware
 from icalendar import Calendar, Event
-from starlette.testclient import TestClient
 
 from src.services import expansion
 from src.services.feed_fetch import FeedDownloader
 from src.services.feed_filter import filter_feed
 from src.services.ical import CalendarFeed, MultiCalendarService
+from src.services.response_limit import ResponseLimit
 
 
 def _ok_response(*args, **kwargs):
@@ -1011,7 +1015,7 @@ def test_long_text_is_cut_with_a_marker():
 
 @pytest.mark.parametrize(
     "text",
-    ["x" * 4000, "\U0001f600" * 1000, '"' * 2000],
+    ["x" * 4000, "\U0001f600" * 330, '"' * 2000],
     ids=["ascii", "emoji", "escaped"],
 )
 @pytest.mark.parametrize(
@@ -1027,7 +1031,7 @@ def test_long_text_is_cut_with_a_marker():
     ids=["dict", "today", "upcoming", "search", "conflicts", "analyze"],
 )
 def test_result_is_bounded(monkeypatch, call, text):
-    """By its size as JSON in UTF-8, whatever the text needs there."""
+    """By its size as JSON in ASCII, whatever the text needs there."""
     monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", "50000")
     now = datetime.now(UTC)
     # Overlapping, in this week and today whatever the time and the weekday.
@@ -1042,9 +1046,80 @@ def test_result_is_bounded(monkeypatch, call, text):
     notice = result[-1] if isinstance(result, list) else result
     assert notice["truncated"] is True
     assert "ICAL_MAX_RESULT_CHARS" in notice["warnings"][0]
-    assert 20_000 < len(json.dumps(result, ensure_ascii=False).encode()) < 52_000
+    assert 20_000 < len(json.dumps(result)) < 52_000
 
 
+@pytest.fixture
+def server_with():
+    """Builds a server with these feeds, each given as its components."""
+    services = []
+
+    def build(*feeds):
+        mcp = FastMCP("test")
+        service = MultiCalendarService([], mcp=mcp)
+        service.stop()
+        services.append(service)
+        for number, components in enumerate(feeds):
+            feed = CalendarFeed(f"https://example.com/{number}.ics", f"Test{number}")
+            feed.load(_calendar(*components), 20_000)
+            service.feeds[feed.id] = feed
+        return mcp
+
+    yield build
+    for service in services:
+        service.close()
+
+
+class _Slow(Middleware):
+    async def on_call_tool(self, context, call_next):
+        await asyncio.sleep(0.05)
+        return await call_next(context)
+
+
+def _call_as_events(mcp, calls, mode="auto"):
+    """The results of concurrent calls by the stock client, and the largest SSE event.
+
+    A call that takes longer than the SDK's 15 s is answered with an event instead of
+    plain JSON, and only an event has a size limit in the client. Here every call is.
+    """
+    sizes = []
+    mcp.add_middleware(_Slow())
+
+    async def run():
+        app = mcp.http_app(stateless_http=True, host_origin_protection=False)
+
+        async def recorder(scope, receive, send):
+            async def measure(message):
+                if (body := message.get("body", b"")).startswith(b"event: message"):
+                    sizes.append(len(body))
+                await send(message)
+
+            await app(scope, receive, measure)
+
+        def connect(**options):
+            return httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(recorder), **options
+            )
+
+        async def call(tool, arguments):
+            transport = StreamableHttpTransport(
+                "http://127.0.0.1/mcp", httpx_client_factory=connect
+            )
+            async with Client(transport, mode=mode) as client:
+                return await client.call_tool_mcp(tool, arguments)
+
+        async with app.router.lifespan_context(app):
+            return await asyncio.gather(*(call(*each) for each in calls))
+
+    with patch("mcp.server._streamable_http_modern._SSE_PING_INTERVAL", 0.01):
+        results = asyncio.run(run())
+    assert len(sizes) >= len(calls), "some calls were not answered with an event"
+    return results, max(sizes)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+@pytest.mark.parametrize("text", ['"\\\\' * 1500, "\U0001f600" * 1500, "\xe9" * 3000],
+                         ids=["escaped", "emoji", "accented"])  # fmt: skip
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [
@@ -1059,35 +1134,97 @@ def test_result_is_bounded(monkeypatch, call, text):
         ("analyze_calendar_conflicts", {"days_ahead": "7"}),
     ],
 )
-def test_full_result_fits_into_one_sse_event(tool, arguments):
-    """The MCP client for Python aborts at 1 MiB. A result is sent twice, and once of
-    that as JSON within JSON: with text like this, three times its size."""
-    text = '"\\\\' * 1500
-    mcp = FastMCP("test")
-    service = MultiCalendarService([], mcp=mcp)
-    service.stop()
-    feed = CalendarFeed("https://example.com/test.ics", "Test")
+def test_full_result_fits_into_one_sse_event(server_with, tool, arguments, text, mode):
+    """The MCP client for Python aborts at 1 MiB. A result is sent twice, once of that
+    as JSON within JSON, and to a current client with all but ASCII escaped."""
     starts = [_IN_RANGE, _in_days(1), _in_days(0)] * 30
-    feed.load(
-        _calendar(
-            *(_vevent(f"big{i}{text}", start, "DURATION:PT20H", f"DESCRIPTION:{text}")
-              for i, start in enumerate(starts))
-        ),
-        1_000,
-    )  # fmt: skip
-    service.feeds[feed.id] = feed
-    app = mcp.http_app(stateless_http=True, host_origin_protection=False)
-    with TestClient(app) as client:
-        response = client.post(
-            "/mcp",
-            headers={"Accept": "application/json, text/event-stream"},
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                  "params": {"name": tool, "arguments": arguments}},
-        )  # fmt: skip
-    events = response.content.split(b"\r\n\r\n")
-    assert b"ICAL_MAX_RESULT_CHARS" in response.content
-    assert b'"structuredContent"' in response.content
-    assert 800_000 < max(map(len, events)) < 950_000
+    mcp = server_with(
+        _vevent(f"big{i}{text}", start, "DURATION:PT20H", f"DESCRIPTION:{text}")
+        for i, start in enumerate(starts)
+    )
+    [result], largest = _call_as_events(mcp, [(tool, arguments)], mode)
+    assert "ICAL_MAX_RESULT_CHARS" in result.content[0].text
+    assert result.structured_content
+    assert 80_000 < largest < 950_000
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "items", "count"),
+    [
+        ("get_events_between_dates",
+         {"start_date": "2026-01-01", "end_date": "2026-01-03"}, "events", "events_count"),
+        ("get_today_events", {}, None, None),
+        ("get_calendar_conflicts", {}, "conflicts", "conflict_count"),
+        ("analyze_calendar_conflicts", {"days_ahead": "7"}, "conflicts", None),
+    ],
+)  # fmt: skip
+def test_measured_limit_holds_when_the_estimate_fails(
+    server_with, tool, arguments, items, count
+):
+    starts = [_IN_RANGE, _in_days(1), _in_days(0)] * 100
+    text = "\U0001f600" * 1500
+    mcp = server_with(
+        _vevent(f"big{i}{text}", start, "DURATION:PT20H", f"DESCRIPTION:{text}")
+        for i, start in enumerate(starts)
+    )
+    with patch.object(expansion, "json_size", return_value=0):
+        [result], largest = _call_as_events(mcp, [(tool, arguments)])
+    sent = json.loads(result.content[0].text)
+    notice = sent if items else sent[-1]
+    assert sent == (
+        result.structured_content if items else result.structured_content["result"]
+    )
+    assert notice["truncated"] is True
+    assert "too large for one response" in notice["warnings"][-1]
+    shown = sent[items] if items else sent[:-1]
+    assert shown and all("truncated" not in item for item in shown)
+    assert count is None or sent[count] == len(shown)
+    assert 250_000 < largest < 1_002_000
+
+
+def test_response_limit_follows_the_setting_of_the_current_service(monkeypatch):
+    mcp = FastMCP("test")
+    for limit in ("300000", "1000", "600000"):
+        monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", limit)
+        MultiCalendarService([], mcp=mcp).close()
+    limits = [
+        each.max_bytes for each in mcp.middleware if isinstance(each, ResponseLimit)
+    ]
+    assert limits == [2_000_000]
+
+
+def test_result_that_cannot_be_shortened_becomes_an_error(server_with):
+    """The last line: whatever a tool returns, the response fits."""
+    mcp = server_with()
+    mcp.tool(name="long")(lambda: {"text": "\xe9" * 200_000})
+    [result], largest = _call_as_events(mcp, [("long", {})])
+    assert result.is_error
+    assert "too large" in result.structured_content["error"]
+    assert largest < 2_000
+
+
+def test_concurrent_queries_over_mixed_feeds_fit_into_sse_events(server_with):
+    """Each feed gets a share of one result, so their texts add up in it."""
+    at = [f"DTSTART:2026{i % 9 + 1:02}{i % 28 + 1:02}T100000Z" for i in range(200)]
+    mcp = server_with(
+        [
+            _vevent(f"a{i}", day, "DESCRIPTION:" + "\\\\" * 4000)
+            for i, day in enumerate(at)
+        ],
+        [
+            _vevent(f"b{i}", day, "DESCRIPTION:" + "\U0001f600" * 2040)
+            for i, day in enumerate(at)
+        ],
+        [_vevent(f"m{i}" + "\U0001f600" * 60, _in_days(0.1)) for i in range(200)],
+    )
+    calls = [
+        ("get_events_between_dates",
+         {"start_date": f"2026-0{i % 3 + 1}-{i % 28 + 1:02}", "end_date": "2026-12-20"})
+        for i in range(40)
+    ]  # fmt: skip
+    results, largest = _call_as_events(mcp, calls)
+    assert all('"truncated":true' in result.content[0].text for result in results)
+    assert largest < 950_000
 
 
 QUERY_TOOLS = {

@@ -35,6 +35,7 @@ from .feed_fetch import (
     FeedTimeoutError,
 )
 from .feed_filter import DEFAULT_MAX_FEED_EVENTS, filter_feed
+from .response_limit import MAX_RESPONSE_BYTES, ResponseLimit
 from .settings import positive_int_env
 
 if TYPE_CHECKING:
@@ -1175,6 +1176,14 @@ class MultiCalendarService:
         mcp = self.mcp
         if mcp is None:
             return
+        # A service replaces another one when the configuration changes.
+        mcp.middleware[:] = [
+            each for each in mcp.middleware if not isinstance(each, ResponseLimit)
+        ]
+        # An operator who raises the limit has raised the one of the clients too.
+        mcp.add_middleware(
+            ResponseLimit(max(MAX_RESPONSE_BYTES, self.max_result_chars * 10 // 3))
+        )
         # Register tool methods with MCP
         # NOTE: Getter tools commented out - use resources instead for read-only data
         # Resources provide: calendar-info, today-events, upcoming-events

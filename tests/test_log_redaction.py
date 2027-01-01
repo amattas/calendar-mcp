@@ -261,6 +261,8 @@ class _ToolCollector:
 
     def __init__(self) -> None:
         self.tools: dict[str, Callable[..., Any]] = {}
+        self.middleware: list[Any] = []
+        self.add_middleware = self.middleware.append
 
     def tool(self, *, name: str, **_: Any) -> Callable[..., Any]:
         return lambda function: self.tools.setdefault(name, function)
