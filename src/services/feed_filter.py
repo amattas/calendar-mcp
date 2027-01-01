@@ -57,6 +57,9 @@ DATE_TIME = "DATE-TIME"
 PERIOD = "PERIOD"
 RULE = "RECUR"
 OFFSET = "UTC-OFFSET"
+# The one other parameter that is written, as a part of the line's name: the event changes
+# all later occurrences too. It has its own weights below.
+THIS_AND_FUTURE = "RECURRENCE-ID;RANGE=THISANDFUTURE"
 
 
 @dataclass(frozen=True)
@@ -88,7 +91,7 @@ WEIGHTS: dict[tuple[str, str, str], Weight] = {
     ("VEVENT", "DURATION", DURATION): Weight(1),
     **{
         ("VEVENT", name, kind): Weight(2)
-        for name in ("DTSTART", "DTEND", "RECURRENCE-ID")
+        for name in ("DTSTART", "DTEND", "RECURRENCE-ID", THIS_AND_FUTURE)
         for kind in (DATE, DATE_TIME)
     },
     **{
@@ -216,6 +219,7 @@ class _Value:
     text: str
     items: int = 1
     tzid: str = ""
+    future: bool = False  # written as THIS_AND_FUTURE
 
 
 @dataclass
@@ -504,7 +508,8 @@ class _Filter:
         lines = [f"BEGIN:{block.name}\r\n"]
         for name, values in block.values.items():
             for value in values:
-                weight = WEIGHTS[block.name, name, value.kind]
+                line = THIS_AND_FUTURE if value.future else name
+                weight = WEIGHTS[block.name, line, value.kind]
                 cost += weight.line + weight.item * value.items
                 parameters = ""
                 if value.kind in (DATE, PERIOD):
@@ -512,7 +517,7 @@ class _Filter:
                 if value.tzid:
                     parameters += f';TZID="{value.tzid}"'
                     cost += COST_TZID
-                lines.append(f"{name}{parameters}:{value.text}\r\n")
+                lines.append(f"{line}{parameters}:{value.text}\r\n")
         text = "".join([*lines, *block.parts, f"END:{block.name}\r\n"])
         parent.cost += block.cost + cost
         # Zones first: the library parses a feed twice if an event precedes its zone.
@@ -570,6 +575,7 @@ class _Filter:
     ) -> None:
         """DTSTART, DTEND, RECURRENCE-ID, or the dates of an RDATE or EXDATE line."""
         declared = tzid = ""
+        future = False
         for match in _PARAMETER.finditer(parameters):
             parameter, value = match[1].upper(), match[2].strip('"')
             if parameter == "TZID":
@@ -577,7 +583,8 @@ class _Filter:
             elif parameter == "VALUE":
                 declared = value.upper()
             elif parameter == "RANGE" and name == "RECURRENCE-ID":
-                self._dropped_ranges += 1
+                future = value.upper() == "THISANDFUTURE"
+                self._dropped_ranges += not future
         several = name in _LIST_PROPERTIES
         if several:
             block.dates += text.count(",") + 1
@@ -602,7 +609,11 @@ class _Filter:
         for kind, values in by_kind.items():
             block.values.setdefault(name, []).append(
                 _Value(
-                    kind, ",".join(v.text for v in values), len(values), values[0].tzid
+                    kind,
+                    ",".join(v.text for v in values),
+                    len(values),
+                    values[0].tzid,
+                    future,
                 )
             )
 
@@ -709,8 +720,8 @@ class _Filter:
             warnings.append(f"{self._dropped_values} invalid value(s) were left out")
         if self._dropped_ranges:
             warnings.append(
-                f"{self._dropped_ranges} change(s) to an event and all that follow "
-                "(RANGE) are shown for one occurrence only"
+                f"{self._dropped_ranges} change(s) with an unsupported RANGE are "
+                "shown for one occurrence only"
             )
         if self._dropped_rules:
             warnings.append(

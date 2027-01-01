@@ -193,7 +193,8 @@ properties and rule values per feed and in total, and reject feeds over the cap.
    Python's count of allocated blocks and of the peak resident size, against twice what the cost
    allows plus 1,000,000 blocks and 128 MiB. Both cover the whole process, hence the wide margins. A
    feed over them is discarded and keeps its last good calendar.
-9. **Lost on purpose by writing values again:** `RANGE=THISANDFUTURE` (common
-   calendars split the series instead), events without a usable `DTSTART` or `RECURRENCE-ID`, single invalid values.
-   All are counted in the warnings. Every query tool reports the state of the feeds it read, also if
-   one is not loaded.
+9. **Lost on purpose by writing values again:** any `RANGE` other than `THISANDFUTURE` (RFC 5545
+   dropped `THISANDPRIOR`), events without a usable `DTSTART` or `RECURRENCE-ID`, single invalid
+   values. All are counted in the warnings. `RANGE=THISANDFUTURE` is a fixed text, so it is written and
+   has its own weight. Every query tool reports the state of the feeds it read, also if one is not
+   loaded.

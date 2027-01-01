@@ -749,6 +749,7 @@ _0_TO_59 = ",".join(map(str, range(60)))
 _FLOOD = ",".join(["2"] * 900)
 _DATES = ",".join(f"2026{i // 1000 % 9 + 1:02}{i % 28 + 1:02}T{i % 24:02}0000Z"
                   for i in range(100_000))  # fmt: skip
+_MINUTES = ",".join(f"20200101T{i // 60:02}{i % 60:02}00Z" for i in range(1, 1_440))
 _zone_ids = itertools.count()
 _HOSTILE_START = "DTSTART:20260101T000000Z"
 _IN_RANGE = "DTSTART:20260102T100000Z"
@@ -837,6 +838,25 @@ def test_zones_of_one_name_belong_to_their_own_feed():
             0,
             "omitted",
         ),
+        # The library walks the series again for each override that recurs itself. All of
+        # it, as the first override makes every later occurrence last 100 years.
+        (
+            [
+                *_hostile("SEQUENCE:5", f"RDATE:{_MINUTES}", start="DTSTART:20200101T000000Z"),
+                *(
+                    _vevent(
+                        "hostile",
+                        f"DTSTART:202002{day:02}T{hour:02}{minute:02}00Z",
+                        f"RECURRENCE-ID;RANGE=THISANDFUTURE:202002{day:02}T{hour:02}{minute:02}00Z",
+                        "RRULE:FREQ=DAILY",
+                        "DURATION:P36500D" if (day, hour, minute) == (1, 0, 0) else "DURATION:PT1M",
+                    )
+                    for day in range(1, 6) for hour in range(20) for minute in range(60)
+                ),
+            ],
+            0,
+            "time limit",
+        ),
         (_hostile("DURATION:P900000D", "RRULE:FREQ=DAILY"), 2, "invalid value"),
         # dateutil raises IndexError; the first occurrence is kept.
         (_hostile("RRULE:FREQ=MONTHLY;BYDAY=9MO", start=_IN_RANGE), 1, "omitted"),
@@ -860,7 +880,7 @@ def test_zones_of_one_name_belong_to_their_own_feed():
         "hourly-feb-30", "huge-count", "long-setpos-list", "exdates", "rdates",
         "many-rules", "daily-setpos-flood", "weekly-setpos-flood",
         "monthly-setpos-flood", "yearly-setpos-flood", "100-rules-feb-30",
-        "huge-duration", "ninth-monday", "attendees", "zone-secondly", "zone-interval-0",
+        "future-overrides", "huge-duration", "ninth-monday", "attendees", "zone-secondly", "zone-interval-0",
         "zone-year-1", "blank-lines-lf", "blank-lines-crlf", "parameters",
     ],
 )  # fmt: skip
@@ -940,6 +960,9 @@ def test_ordinary_feed_is_read_as_the_libraries_read_it():
                 f"EXDATE;{zone}:20260107T090000"),
         _vevent("moved", "DTSTART:20260101T080000Z", "RRULE:FREQ=DAILY;COUNT=10"),
         _vevent("moved", "DTSTART:20260105T120000Z", "RECURRENCE-ID:20260104T080000Z"),
+        _vevent("rescheduled", "DTSTART:20260101T080000Z", "RRULE:FREQ=DAILY;COUNT=10"),
+        _vevent("rescheduled", "DTSTART:20260104T120000Z", "DURATION:PT2H",
+                "RECURRENCE-ID;RANGE=THISANDFUTURE:20260104T080000Z"),
         _vevent("all-day", "DTSTART;VALUE=DATE:20200110", "RRULE:FREQ=YEARLY"),
         _vevent("rdate", "DTSTART:20251201T080000Z", "RDATE:20260110T080000Z"),
         _vevent("hourly", "DTSTART:20260108T090000Z",
@@ -968,7 +991,7 @@ def test_ordinary_feed_is_read_as_the_libraries_read_it():
     result = service.get_events_between_resource("2025-12-01", "2026-02-01")
 
     assert sorted(result["events"], key=key) == sorted(expected, key=key)
-    assert len({event["summary"] for event in expected}) == 8
+    assert len({event["summary"] for event in expected}) == 9
     assert feed.calendar["X-WR-CALNAME"] == unfiltered["X-WR-CALNAME"]
     assert not {"truncated", "warnings"} & result.keys()
 
@@ -1045,9 +1068,9 @@ QUERY_TOOLS = {
         (["RRULE:FREQ=DAILY;INTERVAL=0"], None, "recurrence of 1 event(s) was omitted"),
         (["RECURRENCE-ID:x"], None, "1 event(s) were left out"),
         (
-            ["RECURRENCE-ID;RANGE=THISANDFUTURE:20260102T100000Z"],
+            ["RECURRENCE-ID;RANGE=THISANDPRIOR:20260102T100000Z"],
             None,
-            "1 change(s) to an event and all that follow (RANGE)",
+            "1 change(s) with an unsupported RANGE",
         ),
     ],
     ids=["not-loaded", "refused", "stale", "recurrence", "event", "range"],

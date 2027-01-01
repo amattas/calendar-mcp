@@ -109,12 +109,15 @@ backslash, control characters or a scheme other than `http` and `https` is an er
 **Feed content.** Only the events, time zones and properties that the tools use are read from a
 feed, and each value is checked and written again before the calendar library sees it:
 
-- Of the parameters only the time zone (`TZID`) is used. A date, a date and time or a period is told
-  by its form, whatever `VALUE` says; only `VALUE=DATE` cuts a date and time to its date.
+- Of the parameters only the time zone (`TZID`) and `RANGE=THISANDFUTURE` are used. A date, a date and
+  time or a period is told by its form, whatever `VALUE` says; only `VALUE=DATE` cuts a date and time
+  to its date.
 - A value that is not valid is left out, and the event stays. An event whose `DTSTART` or
   `RECURRENCE-ID` is missing or not valid is left out as a whole.
 - `DURATION` is at most 100 years, `SEQUENCE` has at most 9 digits.
-- `RECURRENCE-ID;RANGE=THISANDFUTURE` changes the one occurrence it names, not those that follow.
+- `RECURRENCE-ID;RANGE=THISANDFUTURE` changes the occurrence it names and all that follow. With any
+  other `RANGE`, such as the deprecated `THISANDPRIOR`, only the one it names is changed, and the
+  warnings of a query say so.
 - Names and roles of attendees and organizers are parameters, so only their addresses are shown.
 
 Values and events that are left out are counted in the warnings of a query; parameters, and properties

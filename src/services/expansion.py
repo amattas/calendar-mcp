@@ -231,6 +231,16 @@ def _guarded_series(guard: ExpansionGuard) -> Callable[[Sequence[Any]], Any]:
     class GuardedSeries(Series):
         RecurrenceRules = GuardedRules
 
+        def rrule_between(self, span_start: Any, span_stop: Any) -> Generator[Any]:
+            """The library walks these for the query, and again for each override that
+            recurs itself. What it skips is not seen by DeferredSeries."""
+            if guard.out_of_time():
+                return
+            for start in super().rrule_between(span_start, span_stop):
+                if guard.out_of_time():
+                    return
+                yield start
+
     class DeferredSeries:
         """All components with one UID. Nothing is computed before its turn comes."""
 
