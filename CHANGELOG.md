@@ -17,9 +17,12 @@ Releases before 2.1.2 are described in their GitHub releases. `DECISIONS.md` has
 
 ### Changed
 
-- `ICAL_MAX_RESULT_CHARS` defaults to 300,000 and counts JSON in ASCII, so text in other scripts and
-  emoji count more. Every tool result is also measured before it is sent, and shortened above
-  1,000,000 bytes: the MCP client for Python aborts at 1 MiB when a call takes more than 15 seconds.
-  Ask for shorter ranges, or for one feed, if results are truncated.
+- `ICAL_MAX_RESULT_CHARS` defaults to 300,000 and counts JSON in ASCII, where any other character
+  takes 6 bytes and an emoji 12. So a result holds fewer events in other scripts: in samples 249 in
+  Russian and 370 in Japanese, against 567 and more in English. Recurring events are read last, so
+  they are the ones left out. Ask for shorter ranges, or for one feed, if results are truncated, or
+  raise the limit if your client accepts events over 1 MiB.
+- Every tool result is also measured before it is sent, and shortened above 1,000,000 bytes: the MCP
+  client for Python aborts at 1 MiB when a call takes more than 15 seconds.
 - python-dateutil has to be older than version 5: the check of custom time zones depends on it.
 - An event that cannot be read is left out with a warning. The query returns all others.

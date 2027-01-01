@@ -169,16 +169,24 @@ reading events stops after 3 seconds of CPU time. Single events are read before 
 that limit cuts recurring events first. Conflict detection checks at most 10,000 overlapping pairs.
 
 `ICAL_MAX_RESULT_CHARS` holds about 420 of the events described above, and fewer if their text is not
-ASCII: an accented letter counts 6 bytes, an emoji 12. Each feed has an equal share
-of it, and what small feeds leave goes to larger ones. Reading a feed stops at the first event that
-does not fit in its share: ask for a shorter range, or for one feed. The conflict tools see only the
-events that fit. The response itself is two to three times as large, because MCP sends the result as
+ASCII: a character counts 6 bytes, an emoji 12. Calendars in other scripts lose the most, because
+there it is every letter. In samples of ordinary calendars a full result held 567 to 751 events in
+English, 595 with emoji in the titles, 477 in French, 370 in Japanese and 249 in Russian.
+
+Each feed has an equal share of the limit, and what small feeds leave goes to larger ones. Reading a
+feed stops at the first event that does not fit in its share, and recurring events are read last, so
+they are the ones left out. Ask for a shorter range, or for one feed. If your client accepts larger
+events than 1 MiB (below), raise `ICAL_MAX_RESULT_CHARS`. The conflict tools see only the events that
+fit.
+
+The response itself is two to three times as large, because MCP sends the result as
 text and as structured data. The MCP client for Python gives up on a server-sent event over 1 MiB
 (`Server-sent event exceeded the 1048576 byte limit`). Current clients get one when a call takes more
 than 15 seconds, which happens on a busy server; otherwise they get plain JSON without that limit.
 
 Every finished tool result is therefore measured as it would be sent in such an event. One over
-1,000,000 bytes is shortened, with `truncated` and a warning. The largest event in the tests, full
+1,000,000 bytes is shortened, with `truncated` and a warning. Its lists are not complete then; totals,
+such as `total_conflicts`, include what was left out. The largest event in the tests, full
 results of each tool with the worst text, has 878,505 bytes. A higher `ICAL_MAX_RESULT_CHARS` raises
 this second limit too, to ten thirds of it, so raise it only for clients that accept more.
 
