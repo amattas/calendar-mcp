@@ -53,10 +53,12 @@ python scripts/verify_auth.py --domain localhost:8080 --no-https
 
 **Limits (Optional):** positive integers; what a feed or a query may cost, see [Limits](docs/configuration.md#limits)
 - `ICAL_MAX_FEED_BYTES` - Largest feed accepted, decompressed (default: `10485760`, 10 MiB)
+- `ICAL_MAX_FEED_EVENTS` - Most events accepted in one feed (default: `50000`)
 - `ICAL_FETCH_TIMEOUT_SECONDS` - Total time for one feed download (default: `90`)
 - `ICAL_MAX_QUERY_DAYS` - Longest date range of one query (default: `366`)
 - `ICAL_MAX_OCCURRENCES_PER_EVENT` - Occurrences returned per recurring event and query (default: `2000`)
 - `ICAL_MAX_OCCURRENCES_PER_FEED` - Events returned per feed and query (default: `10000`)
+- `ICAL_MAX_RESULT_CHARS` - Event text in one result, in characters (default: `10000000`)
 
 **HTTP Mode:**
 - `MCP_API_KEY` - API key for path authentication; required unless `HOST` is a loopback address (see [Authentication](#authentication))
@@ -204,9 +206,9 @@ Use `printf '%s'`, not `echo`, so no newline is hashed (`sha256sum` works in pla
 
 > **Note:** Calendar feeds are configured via the `ICAL_FEED_CONFIGS` environment variable. To add or remove feeds, update the configuration and restart the server.
 
-> **Feed URLs are never returned.** They hold a secret token, so `feed_url`, `url` and `source_feed` carry only the scheme and host (`https://calendar.google.com`). Use the feed name or ID to tell feeds apart and to filter.
+> **Feed URLs are never returned.** They hold a secret token, so `feed_url`, `url` and `source_feed` carry only the scheme and host (`https://calendar.google.com`). Use the feed name or ID to tell feeds apart and to filter. A feed configured without a name is called `<host>-<feed ID>`.
 
-> **Incomplete results are marked.** When a [limit](docs/configuration.md#limits) cuts a result, it carries `"truncated": true` and `warnings` saying what is missing.
+> **Incomplete results are marked.** When a [limit](docs/configuration.md#limits) cuts a result, or a feed holds a recurrence rule that is refused as invalid or too expensive, it carries `"truncated": true` and `warnings` saying what is missing. Texts over 8,192 characters end with `... [truncated]`.
 
 ### Server Management
 - `get_current_datetime` - Get current date/time in configured timezone

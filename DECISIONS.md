@@ -122,18 +122,34 @@ implementation.
 1. **Tool output shows a feed's scheme and host only.** `feed_url`, `url` and `source_feed` keep
    their names but hold `safe_url()`; errors are built from the HTTP status or the exception type,
    never `str(e)` of a fetch. Cached results carry `CACHE_VERSION` in their key (now `v2`), so
-   results cached by an older release, with full URLs, are not served. urllib3 logs at INFO or
-   above even with `DEBUG=true`: its DEBUG lines print request paths, and tokens under 16
-   characters are not redacted there.
-2. **A feed is at most 10 MiB decoded** (`ICAL_MAX_FEED_BYTES`) and downloads within 90 s in total
-   (`ICAL_FETCH_TIMEOUT_SECONDS`), over at most 5 redirects. A refused feed is not parsed and keeps
-   its last good calendar. Two requests behaviors shape the code: even `allow_redirects=False`
-   reads a redirect's whole body (to fill `Response.next`), so redirects are resolved by our own
-   session class; and its timeout bounds one read, not the download, so the download runs in a
-   thread the caller stops waiting for (at most one per feed).
-3. **Query-time expansion is bounded**, per query: 366 days (`ICAL_MAX_QUERY_DAYS`, an error above
-   it), 2,000 occurrences per recurring event (`ICAL_MAX_OCCURRENCES_PER_EVENT`), 10,000 events per
-   feed (`ICAL_MAX_OCCURRENCES_PER_FEED`). Fixed: 500,000 steps per rule, 5 s CPU per feed, 1,440
-   times of day per rule, 10,000 overlapping pairs in conflict detection. What is cut is reported
-   with `truncated` and `warnings`, never dropped silently. Limits apply per feed so one feed cannot
-   use up another's share.
+   results cached by an older release, with full URLs, are not served.
+2. **No part of a feed's path or query is ever a name or a log line.** A generated name is
+   `<host>-<feed ID>` (replaces round three, item 1: short path segments can be tokens), a URL given
+   as a name is not used, and parts of a delimited `ICAL_FEED_CONFIGS` that hold no URL are ignored.
+   Records of `urllib3` and `requests` keep their message and numbers; every text argument and
+   exception is dropped, at any level, because short tokens and redirect targets are not registered
+   for redaction.
+3. **Feed credentials go to the feed's own scheme, host and port only.** Each `Location` is parsed
+   once, by urllib3's parser, which is the one that decides where the connection goes, and the next
+   request is rebuilt from the parsed parts. Ambiguous or credential-bearing locations are refused,
+   not repaired. An `http` to `https` upgrade drops credentials too (requests keeps them).
+4. **A feed is at most 10 MiB decoded** (`ICAL_MAX_FEED_BYTES`) **and 50,000 events**
+   (`ICAL_MAX_FEED_EVENTS`), and downloads within 90 s in total (`ICAL_FETCH_TIMEOUT_SECONDS`), over
+   at most 5 redirects. A refused feed is not parsed and keeps its last good calendar. Two requests
+   behaviors shape the code: even `allow_redirects=False` reads a redirect's whole body (to fill
+   `Response.next`), so redirects are resolved by our own session class; and its timeout bounds one
+   read, not the download, so the download runs in a thread the caller stops waiting for (at most
+   one per feed).
+5. **Feeds are reduced to an allow-list before a library reads them** (`feed_filter.py`): known
+   components and properties, bounded counts and lengths, and only recurrence rules that are cheap by
+   construction. Checks during expansion cannot be the guarantee, because a rule that produces
+   nothing never reaches them. The accepted rules are in `docs/configuration.md`. Dropped on purpose:
+   every sub-daily rule with a `BYxxx` part. `BYYEARDAY` is capped at 100 values rather than at every
+   day of the year, because each value is compared with each day of the walk.
+6. **Query-time limits are the second line**, per feed and query: 366 days (`ICAL_MAX_QUERY_DAYS`,
+   an error above it), 2,000 occurrences per recurring event (`ICAL_MAX_OCCURRENCES_PER_EVENT`),
+   10,000 events per feed (`ICAL_MAX_OCCURRENCES_PER_FEED`). Fixed: 500,000 steps per rule, 3 s CPU
+   per feed, 1,440 times of day per rule, 10,000 overlapping pairs in conflict detection. One result
+   holds at most 10,000,000 characters of event text (`ICAL_MAX_RESULT_CHARS`), shared out so that
+   one feed cannot crowd out the others. What is cut is reported with `truncated` and `warnings`,
+   never dropped silently.

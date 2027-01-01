@@ -31,23 +31,49 @@ positive integer; anything else is ignored with a warning and the default applie
 | Name                             | Default    | Limit                                                    |
 |----------------------------------|------------|----------------------------------------------------------|
 | `ICAL_MAX_FEED_BYTES`            | `10485760` | Size of one feed after decompression (10 MiB)            |
+| `ICAL_MAX_FEED_EVENTS`           | `50000`    | Events in one feed                                       |
 | `ICAL_FETCH_TIMEOUT_SECONDS`     | `90`       | Total time to download one feed, redirects included      |
 | `ICAL_MAX_QUERY_DAYS`            | `366`      | Date range of one query                                  |
 | `ICAL_MAX_OCCURRENCES_PER_EVENT` | `2000`     | Occurrences returned for each recurring event, per query |
-| `ICAL_MAX_OCCURRENCES_PER_FEED`  | `10000`    | Events returned from each feed, per query                |
+| `ICAL_MAX_OCCURRENCES_PER_FEED`  | `10000`    | Events returned from each feed, per query or search      |
+| `ICAL_MAX_RESULT_CHARS`          | `10000000` | Characters of event text in one result                   |
 
-**Feed downloads.** At most 5 redirects are followed. A feed that is too large, too slow or
-redirects too often is reported as an error and keeps its last good data; after a restart it has
-none until a refresh succeeds. Parsing needs far more memory than the feed's size (roughly 15 to 25
-times for ordinary events, up to about 80 times for a feed built to be expensive), so raise
-`ICAL_MAX_FEED_BYTES` together with the container's memory limit.
+**Feed downloads.** At most 5 redirects are followed. A feed that is too large, holds too many
+events, is too slow or redirects too often is reported as an error and keeps its last good data;
+after a restart it has none until a refresh succeeds. A loaded feed needs several times its size in
+memory (about 250 MB for 50,000 events in 10 MiB, and for a moment twice that while it is
+refreshed), so raise `ICAL_MAX_FEED_BYTES` and `ICAL_MAX_FEED_EVENTS` together with the container's
+memory limit, and count every feed.
+
+**Credentials.** `https://user:password@host/...` sends Basic credentials to that scheme, host and
+port only. A redirect to any other, including from `http` to `https` on the same host, is followed
+without them: configure the final URL. A redirect whose `Location` is empty or holds credentials, a
+backslash, control characters or a scheme other than `http` and `https` is an error.
+
+**Feed content.** Only the events, time zones and properties that the tools use are read from a
+feed. Long texts are cut at 8,192 characters and end with `... [truncated]`; search does not see the
+rest. At most 500 attendees and categories per event are kept.
+
+**Recurrence rules.** A rule is accepted when its cost is bounded whatever its values:
+
+- `DAILY` to `YEARLY`, with lists no longer than is useful: one `BYSETPOS` value for `DAILY`, 7 for
+  `WEEKLY` and 31 otherwise, 100 `BYYEARDAY` values, 1,440 times of day. `BYWEEKNO` and `BYYEARDAY`
+  are for `YEARLY` rules only, as in RFC 5545.
+- `HOURLY`, `MINUTELY` and `SECONDLY` only without any `BYxxx` part.
+- At most 10 rules and 2,000 `RDATE` and `EXDATE` values per event.
+- In a custom time zone (`VTIMEZONE`), `YEARLY` rules only.
+
+An event with any other rule keeps its first occurrence and loses its recurrence. A custom time zone
+with any other rule is ignored, as if it were not defined: the times of its events are read as UTC
+unless the zone's name is a known one. Every query that includes the feed then carries a warning.
 
 **Queries.** A range over `ICAL_MAX_QUERY_DAYS` is an error. Any other limit returns what fits, with
-`"truncated": true` and `warnings` naming the limit (`get_today_events` returns a list, so there the
-last item is that notice). Two fixed limits also apply to each feed and query: a recurrence rule
-that needs more than 500,000 steps from its start to the end of the range is omitted (about a year
-of a per-minute rule), as are invalid rules that could never finish; and expansion stops after 5
-seconds of CPU time. Conflict detection checks at most 10,000 overlapping pairs.
+`"truncated": true` and `warnings` naming the limit (`get_today_events` and `get_upcoming_events`
+return a list, so there the last item is that notice). Fixed limits also apply to each feed and
+query: a recurrence rule that needs more than 500,000 steps from its start to the end of the range
+(about a year of a per-minute rule), or that has no occurrence within 400 years, is omitted; and
+reading events stops after 3 seconds of CPU time. Single events are read before recurring ones, so
+that limit cuts recurring events first. Conflict detection checks at most 10,000 overlapping pairs.
 
 ## HTTP Mode
 
