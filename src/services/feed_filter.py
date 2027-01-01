@@ -12,6 +12,7 @@ by construction. An event whose rule is refused keeps its first occurrence; the 
 events are not affected.
 """
 
+import codecs
 import re
 import time
 from collections.abc import Iterator
@@ -22,7 +23,7 @@ from .feed_fetch import FeedFetchError
 DEFAULT_MAX_FEED_EVENTS = 50_000
 # Google's limit for a description. Also applies to every other text.
 MAX_TEXT_LENGTH = 8_192
-# Characters read of one content line, each fold counted as one. More than any accepted
+# Bytes read of one content line, each fold counted as one. More than any accepted
 # property needs (2,000 dates of an RDATE), so what is cut off would be refused anyway.
 MAX_LINE_LENGTH = 100_000
 TRUNCATION_MARKER = "... [truncated]"
@@ -42,6 +43,19 @@ MAX_ZONE_CHANGES_PER_FEED = 20_000
 _ZONE_END = 2100
 # Outlook's zones start in 1601; nothing before this year matters to a calendar.
 _ZONE_START = 1900
+
+# What a feed costs, in units of memory. One unit stands for at most 0.5 KB of resident
+# memory at the peak of a load, in the worst feed of each kind (measured).
+# docs/configuration.md says what the limits on the sum guarantee.
+COST_EVENT = 2
+COST_ZONE = 30  # a STANDARD or DAYLIGHT
+COST_ZONE_CHANGES = 10  # this many offset changes cost one unit
+COST_PROPERTY = 1
+COST_DATE = 1  # a date property, in addition, and each of its parameters
+COST_RULE_PART = 2  # FREQ, INTERVAL, BYDAY ...
+COST_RULE_VALUE = 2  # each further value of a rule part: BYDAY=MO,TU has one
+COST_VALUE = 1  # a value of RDATE, EXDATE or CATEGORIES
+COST_TEXT_BYTES = 100  # this many bytes of text, as Python stores it, cost one unit
 
 _CHILDREN = {
     "": {"VCALENDAR"},
@@ -77,13 +91,15 @@ _PROPERTIES = {
 # The first physical line of a content line of interest. Everything else is passed over
 # inside the regex engine, which keeps 10 MiB of junk cheap.
 _LINE = re.compile(
-    "^(BEGIN|END|"
-    + "|".join(sorted(set().union(*_PROPERTIES.values()), key=len, reverse=True))
-    + r")(?=[;:])([^\n]*+)",
+    (
+        "^(BEGIN|END|"
+        + "|".join(sorted(set().union(*_PROPERTIES.values()), key=len, reverse=True))
+        + r")(?=[;:])([^\n]*+)"
+    ).encode(),
     re.MULTILINE | re.IGNORECASE,
 )
 # A folded continuation line; blank lines before it are ignored.
-_CONTINUATION = re.compile(r"\n[\r\n]*+[ \t]([^\n]*+)")
+_CONTINUATION = re.compile(rb"\n[\r\n]*+[ \t]([^\n]*+)")
 # Parameters, and the value: after the first colon outside quotes.
 _PARAMETERS = re.compile(r'((?:;[^:"]*+(?:"[^"]*+"[^:"]*+)*+)?):(.*)', re.DOTALL)
 _DATE_PARAMETER = re.compile(
@@ -127,6 +143,7 @@ class FilteredFeed:
 
     text: str
     warnings: list[str]
+    cost: int
 
 
 @dataclass
@@ -265,16 +282,24 @@ class _Filter:
         self._dropped_zones = 0
         self._stack = [_Block("")]
         self._skipped = 0  # depth inside a component that is left out
+        self._cost = 0
+        self._length = 0  # of the filtered text, and the bytes it needs per character
+        self._width = 1
 
-    def run(self, text: str) -> FilteredFeed:
-        for name, value in _content_lines(text):
+    def run(self, body: bytes) -> FilteredFeed:
+        for name, value in _content_lines(body):
             if name == "BEGIN":
                 self._begin(value[1:].strip().upper())
             elif name == "END":
                 self._end()
             elif not self._skipped:
                 self._property(name, value)
-        return FilteredFeed("".join([*self._stack[0].parts, "\r\n"]), self._warnings())
+        text_cost = self._length * self._width // COST_TEXT_BYTES
+        return FilteredFeed(
+            "".join([*self._stack[0].parts, "\r\n"]),
+            self._warnings(),
+            self._cost + text_cost,
+        )
 
     def _begin(self, name: str) -> None:
         if self._skipped or name not in _CHILDREN.get(self._stack[-1].name, ()):
@@ -297,7 +322,7 @@ class _Filter:
         block = self._stack.pop()
         parent = self._stack[-1]
         if block.name == "VCALENDAR":
-            self._render(parent, block, [*_lines(block), *block.parts])
+            self._render(parent, block, [*self._lines(block), *block.parts])
         elif block.name == "VEVENT":
             self._render(parent, block, self._event(block))
         elif block.name == "VTIMEZONE":
@@ -305,8 +330,7 @@ class _Filter:
         else:
             self._observance(parent, block)
 
-    @staticmethod
-    def _render(parent: _Block, block: _Block, lines: list[str]) -> None:
+    def _render(self, parent: _Block, block: _Block, lines: list[str]) -> None:
         text = f"BEGIN:{block.name}\r\n{''.join(lines)}END:{block.name}\r\n"
         # Zones first: the library parses a feed twice if an event precedes its zone.
         if block.name == "VTIMEZONE":
@@ -388,7 +412,21 @@ class _Filter:
             self._dates += dates
             if rules:
                 block.properties["RRULE"] = [("", rule or "") for rule in bounded]
-        return _lines(block)
+        self._cost += COST_EVENT
+        return self._lines(block)
+
+    def _lines(self, block: _Block) -> list[str]:
+        """The lines of a component's own properties; adds their cost."""
+        lines = []
+        for name, found in block.properties.items():
+            for parameters, value in found:
+                line = f"{name}{parameters}:{value}\r\n"
+                lines.append(line)
+                self._cost += _line_cost(name, parameters, value)
+                self._length += len(line)
+                if not line.isascii():
+                    self._width = max(self._width, _width(line))
+        return lines
 
     def _zone(self, parent: _Block, block: _Block) -> None:
         zone = block.first("TZID")
@@ -401,7 +439,9 @@ class _Filter:
             and block.changes <= MAX_ZONE_CHANGES
             and self._zone_changes <= MAX_ZONE_CHANGES_PER_FEED
         ):
-            self._render(parent, block, [*_lines(block), *block.parts])
+            self._cost += len(block.parts) * COST_ZONE
+            self._cost += block.changes // COST_ZONE_CHANGES
+            self._render(parent, block, [*self._lines(block), *block.parts])
         else:
             self._dropped_zones += 1
 
@@ -462,23 +502,49 @@ class _Filter:
         return warnings
 
 
-def _content_lines(text: str) -> Iterator[tuple[str, str]]:
-    """Name and the rest (parameters, ":" and value) of each line of interest."""
-    for match in _LINE.finditer(text):
-        yield match[1].upper(), _unfolded(text, match)
+def _width(text: str) -> int:
+    """Bytes per character that Python needs to store the text."""
+    highest = max(text)
+    return 1 if highest < "\u0100" else 2 if highest < "\U00010000" else 4
 
 
-def _unfolded(text: str, line: re.Match[str]) -> str:
+def _line_cost(name: str, parameters: str, value: str) -> int:
+    """The cost of a property, without its text."""
+    cost = COST_PROPERTY
+    if name in _DATE_PROPERTIES:
+        cost += COST_DATE * (1 + parameters.count(";"))
+    if name == "RRULE":
+        cost += (value.count(";") + 1) * COST_RULE_PART
+        cost += value.count(",") * COST_RULE_VALUE
+    elif name in ("RDATE", "EXDATE"):
+        # A period is two dates.
+        cost += (value.count(",") + 1 + value.count("/")) * COST_VALUE
+    elif name == "CATEGORIES":
+        cost += (value.count(",") + 1) * COST_VALUE
+    return cost
+
+
+def _content_lines(body: bytes) -> Iterator[tuple[str, str]]:
+    """Name and the rest (parameters, ":" and value) of each line of interest.
+
+    Works on bytes: one emoji makes Python use four bytes for every character of a text.
+    """
+    for match in _LINE.finditer(body):
+        rest = _unfolded(body, match).decode("utf-8", "replace")
+        yield match[1].decode("ascii").upper(), rest
+
+
+def _unfolded(body: bytes, line: re.Match[bytes]) -> bytes:
     """The rest of a content line and its continuation lines, up to MAX_LINE_LENGTH."""
     pieces = []
     room = MAX_LINE_LENGTH
-    part: re.Match[str] | None = line
+    part: re.Match[bytes] | None = line
     while part is not None and room > 0:
         start, end = part.span(part.re.groups)
-        pieces.append(text[start : min(end, start + room)].removesuffix("\r"))
+        pieces.append(body[start : min(end, start + room)].removesuffix(b"\r"))
         room -= end - start + 1
-        part = _CONTINUATION.match(text, end)
-    return "".join(pieces)
+        part = _CONTINUATION.match(body, end)
+    return b"".join(pieces)
 
 
 def _clip(value: str) -> str:
@@ -489,17 +555,9 @@ def _clip(value: str) -> str:
     return value[: len(value) - trailing % 2] + TRUNCATION_MARKER  # no half escape
 
 
-def _lines(block: _Block) -> list[str]:
-    return [
-        f"{name}{parameters}:{value}\r\n"
-        for name, found in block.properties.items()
-        for parameters, value in found
-    ]
-
-
 def filter_feed(body: bytes, max_events: int) -> FilteredFeed:
     """What to parse of a downloaded feed.
 
     Raises FeedFetchError if it holds more than ``max_events`` events.
     """
-    return _Filter(max_events).run(body.decode("utf-8-sig", "replace"))
+    return _Filter(max_events).run(body.removeprefix(codecs.BOM_UTF8))

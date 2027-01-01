@@ -18,6 +18,7 @@ from ..log_redaction import register_secrets, safe_url, url_secrets
 from . import expansion
 from .cache import CacheConfig, CacheTTL, cache_aside
 from .expansion import ExpansionGuard, expand_events
+from .feed_budget import BUDGET, DEFAULT_MAX_FEED_COST, DEFAULT_MAX_TOTAL_COST
 from .feed_fetch import (
     DEFAULT_FETCH_TIMEOUT_SECONDS,
     DEFAULT_MAX_FEED_BYTES,
@@ -63,19 +64,42 @@ class CalendarFeed:
         self.name = name or self._generated_name()
         self.calendar: Calendar | None = None
         self.load_warnings: list[str] = []  # what the load filter left out
+        self.cost = 0  # of the calendar, see feed_filter
         self.last_fetch: datetime | None = None
         self.error: str | None = None
 
-    def load(self, body: bytes, max_events: int) -> Calendar:
+    def load(
+        self,
+        body: bytes,
+        max_events: int,
+        max_cost: int = DEFAULT_MAX_FEED_COST,
+        max_total_cost: int = DEFAULT_MAX_TOTAL_COST,
+    ) -> Calendar:
         """Replace the calendar with a downloaded one; keep the old one on an error."""
         filtered = filter_feed(body, max_events)
-        with _PARSE_LOCK:
-            # Forgets the time zones of earlier feeds: icalendar would use the first
-            # zone it ever saw for every feed that has one of the same name.
-            icalendar.use_zoneinfo()  # type: ignore[no-untyped-call]
-            calendar = Calendar.from_ical(filtered.text)
+        cost = filtered.cost
+        if cost > max_cost:
+            raise FeedFetchError(
+                f"cost {cost} is {cost - max_cost} over the limit of {max_cost} for "
+                "one feed (ICAL_MAX_FEED_COST)"
+            )
+        ticket = BUDGET.reserve(cost, max_total_cost)
+        try:
+            with _PARSE_LOCK:
+                # Forgets the time zones of earlier feeds: icalendar would use the first
+                # zone it ever saw for every feed that has one of the same name.
+                icalendar.use_zoneinfo()  # type: ignore[no-untyped-call]
+                calendar = Calendar.from_ical(filtered.text)
+        except BaseException:
+            BUDGET.release(ticket)
+            raise
+        BUDGET.release_with(ticket, calendar)
         self.calendar, self.load_warnings = calendar, filtered.warnings
+        self.cost = cost
         return calendar
+
+    def unload(self) -> None:
+        self.calendar, self.load_warnings, self.cost = None, [], 0
 
     def _generated_name(self) -> str:
         """A default name: the URL's host and the feed ID.
@@ -111,6 +135,7 @@ class MultiCalendarService:
         self.refresh_interval = refresh_interval_minutes * 60  # Convert to seconds
         self._lock = Lock()
         self._refresh_timer: Timer | None = None
+        self._closed = False
         self.mcp = mcp
         self.cache = cache
 
@@ -123,6 +148,12 @@ class MultiCalendarService:
         )
         self.max_feed_events = positive_int_env(
             "ICAL_MAX_FEED_EVENTS", DEFAULT_MAX_FEED_EVENTS
+        )
+        self.max_feed_cost = positive_int_env(
+            "ICAL_MAX_FEED_COST", DEFAULT_MAX_FEED_COST
+        )
+        self.max_total_cost = positive_int_env(
+            "ICAL_MAX_TOTAL_COST", DEFAULT_MAX_TOTAL_COST
         )
         self.max_query_days = positive_int_env(
             "ICAL_MAX_QUERY_DAYS", expansion.DEFAULT_MAX_QUERY_DAYS
@@ -218,6 +249,8 @@ class MultiCalendarService:
         """Schedule the next automatic refresh"""
         if self._refresh_timer:
             self._refresh_timer.cancel()
+        if self._closed:
+            return
 
         self._refresh_timer = Timer(self.refresh_interval, self._auto_refresh)
         self._refresh_timer.daemon = True
@@ -283,9 +316,22 @@ class MultiCalendarService:
                 # Until this and the parse succeed, the last good calendar stays.
                 body = feed.downloader.fetch(self.max_feed_bytes, self.fetch_timeout)
 
-                calendar = feed.load(body, self.max_feed_events)
+                if self._closed:
+                    raise FeedFetchError("the service was stopped")
+                calendar = feed.load(
+                    body, self.max_feed_events, self.max_feed_cost, self.max_total_cost
+                )
                 feed.last_fetch = datetime.now(UTC)
                 feed.error = None
+                logger.info(
+                    "Feed %s loaded: cost %d of at most %d, all calendars %d of at "
+                    "most %d",
+                    feed.id,
+                    feed.cost,
+                    self.max_feed_cost,
+                    BUDGET.held,
+                    self.max_total_cost,
+                )
 
                 event_count = sum(
                     1 for comp in calendar.walk() if comp.name == "VEVENT"
@@ -1007,6 +1053,18 @@ class MultiCalendarService:
             self._refresh_timer.cancel()
             self._refresh_timer = None
 
+    def close(self) -> None:
+        """Stop for good and free the calendars, for a service that is replaced.
+
+        Waits for a refresh or query in progress. Tools stay registered until the next
+        service registers its own, so dropping the service alone would free nothing.
+        """
+        self._closed = True
+        self.stop()
+        with self._lock:
+            for feed in self.feeds.values():
+                feed.unload()
+
     def _register_mcp_tools(self) -> None:
         """Register MCP tools for this service"""
         mcp = self.mcp
@@ -1237,6 +1295,7 @@ Events matching the search query in:
 • Feed names and IDs (use either as the `feed` parameter of other tools)
 • Feed URLs as scheme and host only (the full URL holds a secret token and is never returned)
 • Event count and last update time of each feed
+• Cost of each feed (a measure of its memory), the total and the limits; a feed over a limit is not loaded and has an `error`
 
 ## Use Cases
 • See available feeds before filtering
@@ -1625,23 +1684,29 @@ Events matching the search query in:
         """Resource providing list of configured calendar feeds"""
         feeds_list = []
         for feed_id, feed in self.feeds.items():
+            calendar = feed.calendar
             feeds_list.append(
                 {
                     "name": feed.name,
                     "id": feed_id,
                     "url": feed.public_url,
-                    "event_count": (
-                        len(feed.calendar.walk("VEVENT")) if feed.calendar else 0
-                    ),
+                    "event_count": (len(calendar.walk("VEVENT")) if calendar else 0),
+                    "cost": feed.cost,
                     "last_updated": (
                         feed.last_fetch.isoformat() if feed.last_fetch else None
                     ),
+                    "error": feed.error,
                 }
             )
 
         return {
             "feeds": feeds_list,
             "feed_count": len(feeds_list),
+            "cost": {
+                "total": BUDGET.held,
+                "max_total": self.max_total_cost,
+                "max_per_feed": self.max_feed_cost,
+            },
             "usage": "Use feed name in ical://feed/{feed_name}/events to get events from a specific feed",
         }
 

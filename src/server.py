@@ -103,7 +103,7 @@ def get_ical_service() -> MultiCalendarService | None:
         # Clean up old service if it exists
         if _ical_service is not None:
             logger.info("Configuration changed, reinitializing calendar service")
-            _ical_service.stop()  # Stop the refresh timer
+            _ical_service.close()  # Before the next one loads its calendars
             _ical_service = None
 
         # Parse calendar configurations
