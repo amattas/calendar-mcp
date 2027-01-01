@@ -83,7 +83,7 @@ def fit(result: ToolResult, max_bytes: int) -> ToolResult:
         if size <= max_bytes:
             return fitted
     # Not the lists, then: nothing of it can be sent.
-    nothing = _mark({"error": "The result is too large for one response"})
+    nothing = {"error": "The result is too large for one response", "truncated": True}
     return ToolResult(nothing, nothing, is_error=True)
 
 

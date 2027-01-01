@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import gzip
+import importlib.util
 import io
 import itertools
 import json
@@ -25,6 +26,7 @@ from fastmcp.server.middleware import Middleware
 from icalendar import Calendar, Event
 
 from src.services import expansion
+from src.services.cache import Cache, MemoryBackend
 from src.services.feed_fetch import FeedDownloader
 from src.services.feed_filter import filter_feed
 from src.services.ical import CalendarFeed, MultiCalendarService
@@ -1201,6 +1203,26 @@ def test_result_that_cannot_be_shortened_becomes_an_error(server_with):
     assert result.is_error
     assert "too large" in result.structured_content["error"]
     assert largest < 2_000
+
+
+def test_response_limit_holds_without_any_calendar(monkeypatch):
+    """The server's own tools answer before, and without, a calendar service."""
+    monkeypatch.setattr("dotenv.dotenv_values", lambda path: {})
+    spec = importlib.util.find_spec("src.server")
+    server = importlib.util.module_from_spec(spec)  # no other test has touched this one
+    spec.loader.exec_module(server)
+    monkeypatch.setattr(server, "get_cache_service", lambda: Cache(MemoryBackend()))
+
+    async def call():
+        async with Client(server.mcp) as client:
+            return await client.call_tool_mcp("clear_cache", {"pattern": "q" * 600_000})
+
+    result = asyncio.run(call())
+    assert result.is_error
+    assert result.structured_content == {
+        "error": "The result is too large for one response",
+        "truncated": True,
+    }
 
 
 def test_concurrent_queries_over_mixed_feeds_fit_into_sse_events(server_with):

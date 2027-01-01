@@ -22,6 +22,7 @@ from .services.cache import Cache, describe_database_url
 
 # Import our service modules
 from .services.ical import MultiCalendarService
+from .services.response_limit import ResponseLimit
 
 # Load environment variables with correct precedence
 config: dict[str, str | None] = {}
@@ -56,6 +57,9 @@ logger = logging.getLogger(__name__)
 
 # Initialize MCP server
 mcp = FastMCP(name="CalendarMCP", version=__version__)
+# Also for the tools below, which answer without a calendar service. The service replaces
+# it with one that follows its settings.
+mcp.add_middleware(ResponseLimit())
 
 # Service instances (will be initialized on first use)
 _ical_service: MultiCalendarService | None = None
