@@ -234,8 +234,7 @@ class TestMultiCalendarService:
 
     # ========== EVENT RETRIEVAL TESTS ==========
 
-    @patch("recurring_ical_events.of")
-    def test_get_events_single_feed(self, mock_recurring):
+    def test_get_events_single_feed(self):
         """Test getting events from a single feed"""
         service = MultiCalendarService([])
 
@@ -254,10 +253,6 @@ class TestMultiCalendarService:
 
         feed.calendar = cal
         service.feeds[feed.id] = feed
-
-        # Mock the recurring_ical_events.of().between() chain
-        mock_between = MagicMock(return_value=[event])
-        mock_recurring.return_value.between = mock_between
 
         events = service.get_events(start_date="2024-01-01", end_date="2024-01-31")
 
@@ -331,8 +326,7 @@ class TestMultiCalendarService:
         for event in events:
             assert "Meeting" in event["summary"]
 
-    @patch("recurring_ical_events.of")
-    def test_get_events_with_pagination(self, mock_recurring):
+    def test_get_events_with_pagination(self):
         """Test getting events with pagination"""
         service = MultiCalendarService([])
 
@@ -342,8 +336,6 @@ class TestMultiCalendarService:
         cal.add("prodid", "-//Test//Test//EN")
         cal.add("version", "2.0")
 
-        # Create 10 mock events
-        mock_events = []
         for i in range(10):
             event = Event()
             event.add("summary", f"Event {i}")
@@ -351,14 +343,9 @@ class TestMultiCalendarService:
             event.add("dtend", datetime(2024, 1, i + 1, 11, 0, 0, tzinfo=UTC))
             event.add("uid", f"event-{i}@example.com")
             cal.add_component(event)
-            mock_events.append(event)
 
         feed.calendar = cal
         service.feeds[feed.id] = feed
-
-        # Mock the recurring_ical_events.of().between() chain
-        mock_between = MagicMock(return_value=mock_events)
-        mock_recurring.return_value.between = mock_between
 
         # Get first 3 events
         events = service.get_events(
@@ -979,6 +966,11 @@ def test_long_text_is_cut_with_a_marker():
 
 
 @pytest.mark.parametrize(
+    "text",
+    ["x" * 4000, "\U0001f600" * 1000, '"' * 2000],
+    ids=["ascii", "emoji", "escaped"],
+)
+@pytest.mark.parametrize(
     "call",
     [
         lambda s: s.get_week_events_resource(),
@@ -990,13 +982,13 @@ def test_long_text_is_cut_with_a_marker():
     ],
     ids=["dict", "today", "upcoming", "search", "conflicts", "analyze"],
 )
-def test_result_text_is_bounded(monkeypatch, call):
+def test_result_is_bounded(monkeypatch, call, text):
+    """By its size as JSON in UTF-8, whatever the text needs there."""
     monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", "50000")
     now = datetime.now(UTC)
     # Overlapping, in this week and today whatever the time and the weekday.
     times = (f"DTSTART:{now - timedelta(days=1):%Y%m%dT%H%M%SZ}",
              f"DTEND:{now + timedelta(days=1):%Y%m%dT%H%M%SZ}")  # fmt: skip
-    text = "x" * 4000
     service = _service_with(
         *(_vevent(f"big{i}{text}", *times, f"DESCRIPTION:{text}") for i in range(20)),
         *(_vevent(f"big{i}{text}", _in_days(1), "RRULE:FREQ=DAILY;COUNT=2")
@@ -1006,7 +998,27 @@ def test_result_text_is_bounded(monkeypatch, call):
     notice = result[-1] if isinstance(result, list) else result
     assert notice["truncated"] is True
     assert "ICAL_MAX_RESULT_CHARS" in notice["warnings"][0]
-    assert 5_000 < len(json.dumps(result)) < 60_000
+    assert 20_000 < len(json.dumps(result, ensure_ascii=False).encode()) < 52_000
+
+
+def test_collecting_stops_at_the_result_limit(monkeypatch):
+    """No occurrence is built that is not returned, and they share their text."""
+    monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", "50000")
+    service = _service_with(
+        _vevent("a", _HOSTILE_START, "RRULE:FREQ=DAILY", "DESCRIPTION:" + "x" * 4000),
+        _vevent("b", _HOSTILE_START, "RRULE:FREQ=DAILY"),
+    )
+    build = recurring_ical_events.Occurrence.as_component
+    with patch.object(
+        recurring_ical_events.Occurrence,
+        "as_component",
+        autospec=True,
+        side_effect=build,
+    ) as built:
+        result = service.get_events_between_resource("2026-01-01", "2026-12-31")
+    assert 10 <= len(result["events"]) < 13
+    assert built.call_count == len(result["events"]) + 1
+    assert len({id(event["description"]) for event in result["events"]}) == 1
 
 
 def test_large_feed_does_not_crowd_out_the_others(monkeypatch):
@@ -1019,6 +1031,8 @@ def test_large_feed_does_not_crowd_out_the_others(monkeypatch):
     service.feeds[other.id] = other
     result = service.get_events_between_resource("2026-01-02", "2026-01-04")
     assert [e["summary"] for e in result["events"]].count("once") == 1
+    # What the small feed leaves of its share goes to the large one.
+    assert len(json.dumps(result)) > 40_000
 
 
 def test_reversed_range_is_empty_and_not_flagged():

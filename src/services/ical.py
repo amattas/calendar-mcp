@@ -2,7 +2,7 @@
 
 import hashlib
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, datetime, timedelta
 from threading import Lock, Timer
 from typing import TYPE_CHECKING, Any
@@ -444,8 +444,19 @@ class MultiCalendarService:
                     ),
                 }
 
-    def _event_to_dict(self, event: Component, feed: CalendarFeed) -> dict[str, Any]:
-        """Convert an iCalendar event to a dictionary with feed information"""
+    def _event_to_dict(
+        self,
+        event: Component,
+        feed: CalendarFeed,
+        texts: dict[int, tuple[Any, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Convert an iCalendar event to a dictionary with feed information
+
+        The occurrences of an event hold the same property objects. With one ``texts``
+        for a whole query, their dictionaries share each text too.
+        """
+        if texts is None:
+            texts = {}
 
         def safe_str(value: Any) -> str | None:
             if value is None:
@@ -461,7 +472,8 @@ class MultiCalendarService:
                     return dt.isoformat()
                 else:
                     return dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
-            return str(value)
+            # The entry keeps the value alive, so that its id stays its own.
+            return texts.setdefault(id(value), (value, str(value)))[1]
 
         # Handle DTEND - if missing, try to use DURATION or default to 1 hour
         dtstart = event.get("DTSTART")
@@ -659,17 +671,16 @@ class MultiCalendarService:
         else:
             feeds_to_query = list(self.feeds.values())
 
-        used = 0
         with self._lock:
-            for position, feed in enumerate(feeds_to_query):
-                if not feed.calendar:
-                    continue
-
-                guard = self._guard(len(feeds_to_query) - position, used)
+            for feed, guard in self._guarded(feeds_to_query):
                 feed_warnings = list(feed.load_warnings)
+                components: Iterable[Component] = ()
                 try:
                     # This gives individual occurrences instead of just the RRULE
-                    components = expand_events(feed.calendar, start_dt, end_dt, guard)
+                    if feed.calendar:
+                        components = expand_events(
+                            feed.calendar, start_dt, end_dt, guard
+                        )
                 except Exception as e:
                     logger.warning(
                         "Failed to expand recurring events for feed %s (%s)",
@@ -680,32 +691,46 @@ class MultiCalendarService:
                         "recurring events could not be expanded; only the first "
                         "occurrence of each is considered"
                     )
-                    guard = self._guard(len(feeds_to_query) - position, used)
                     components = self._starting_between(feed, start_dt, end_dt, guard)
+                texts: dict[int, tuple[Any, str]] = {}
                 for component in components:
-                    event = self._event_to_dict(component, feed)
-                    if not guard.admit_text(event):
+                    event = self._event_to_dict(component, feed, texts)
+                    if not guard.admit_event(event):
                         break
                     events.append(event)
 
-                used += guard.chars
                 feed_warnings += guard.warnings()
                 warnings += self._feed_warnings(feed, feed_warnings)
 
-        # Sort by start date
-        events.sort(key=lambda x: x.get("start") or "")
+        self._sort(events, feeds_to_query)
         return {"events": events, "warnings": warnings}
 
-    def _guard(self, feeds_left: int = 1, used: int = 0) -> ExpansionGuard:
-        """Limits for the next feed of a query, given the characters used so far.
-
-        Per feed, so a large or hostile feed cannot use up the others' share.
-        """
+    def _guard(self, max_size: int) -> ExpansionGuard:
         return ExpansionGuard(
-            self.max_occurrences_per_event,
-            self.max_occurrences_per_feed,
-            max_chars=(self.max_result_chars - used) // feeds_left,
+            self.max_occurrences_per_event, self.max_occurrences_per_feed, max_size
         )
+
+    def _guarded(
+        self, feeds: list[CalendarFeed]
+    ) -> Iterator[tuple[CalendarFeed, ExpansionGuard]]:
+        """The loaded feeds of a query, each with its limits.
+
+        Each feed has a share of the result, so a large or hostile one cannot crowd out
+        the others. What a feed leaves of its share goes to the feeds after it: small
+        feeds come first.
+        """
+        loaded = sorted((f for f in feeds if f.calendar), key=lambda f: f.cost)
+        room = self.max_result_chars
+        for position, feed in enumerate(loaded):
+            guard = self._guard(room // (len(loaded) - position))
+            yield feed, guard
+            room -= guard.size
+
+    @staticmethod
+    def _sort(events: list[dict[str, Any]], feeds: list[CalendarFeed]) -> None:
+        """By start, and events that start together in the order of the feeds."""
+        order = {feed.id: position for position, feed in enumerate(feeds)}
+        events.sort(key=lambda x: (x["start"] or "", order[x["source_feed_id"]]))
 
     def _starting_between(
         self, feed: CalendarFeed, start: datetime, end: datetime, guard: ExpansionGuard
@@ -810,7 +835,7 @@ class MultiCalendarService:
                 if not feed.calendar:
                     continue
 
-                guard = self._guard()
+                guard = self._guard(self.max_result_chars)
                 for component in feed.calendar.walk("VEVENT"):
                     if guard.out_of_time():
                         break
@@ -824,11 +849,11 @@ class MultiCalendarService:
 
             # Sort by start date; only the requested ones are converted
             future_events.sort(key=lambda x: x[0])
-            guard = self._guard()
+            guard = self._guard(self.max_result_chars)
             events = []
             for _, component, feed in future_events[:count]:
                 event = self._event_to_dict(component, feed)
-                if not guard.admit_text(event):
+                if not guard.admit_event(event):
                     break
                 events.append(event)
 
@@ -887,19 +912,14 @@ class MultiCalendarService:
             feeds_to_query = list(self.feeds.values())
 
         warnings: list[str] = []
-        used = 0
         with self._lock:
-            for position, feed in enumerate(feeds_to_query):
-                if not feed.calendar:
-                    continue
-
+            for feed, guard in self._guarded(feeds_to_query):
                 # Also check if query matches feed name (for cross-feed search)
                 feed_name_matches = any(
                     var in feed.name.lower() for var in query_variations
                 )
 
-                guard = self._guard(len(feeds_to_query) - position, used)
-                for component in feed.calendar.walk("VEVENT"):
+                for component in feed.calendar.walk("VEVENT") if feed.calendar else ():
                     if guard.out_of_time():
                         break
                     # Include all events of a matching feed, or with matching text
@@ -909,13 +929,12 @@ class MultiCalendarService:
                         for var in query_variations
                     ):
                         event = self._event_to_dict(component, feed)
-                        if not guard.admit() or not guard.admit_text(event):
+                        if not guard.admit() or not guard.admit_event(event):
                             break
                         matching_events.append(event)
-                used += guard.chars
                 warnings += self._feed_warnings(feed, guard.warnings())
 
-        matching_events.sort(key=lambda x: x.get("start") or "")
+        self._sort(matching_events, feeds_to_query)
         return {"events": matching_events, "warnings": warnings}
 
     def search_events(
@@ -1788,37 +1807,36 @@ Events matching the search query in:
             start_date=now.isoformat(), end_date=week_later.isoformat()
         )
 
-        pairs, warnings = self._overlapping_pairs(found, include_all_day)
-        conflicts = []
-        for event1, event2 in pairs:
+        def describe(
+            event1: dict[str, Any], event2: dict[str, Any]
+        ) -> dict[str, Any] | None:
             is_all_day1 = self._is_all_day_event(event1)
             is_all_day2 = self._is_all_day_event(event2)
             # Skip if both are all-day events (they don't really conflict)
             if is_all_day1 and is_all_day2:
-                continue
+                return None
 
-            conflicts.append(
-                {
-                    "event1": {
-                        "summary": event1.get("summary"),
-                        "start": event1.get("start"),
-                        "end": event1.get("end"),
-                        "all_day": is_all_day1,
-                    },
-                    "event2": {
-                        "summary": event2.get("summary"),
-                        "start": event2.get("start"),
-                        "end": event2.get("end"),
-                        "all_day": is_all_day2,
-                    },
-                    "conflict_type": (
-                        "all_day_overlap"
-                        if (is_all_day1 or is_all_day2)
-                        else "time_overlap"
-                    ),
-                }
-            )
+            return {
+                "event1": {
+                    "summary": event1.get("summary"),
+                    "start": event1.get("start"),
+                    "end": event1.get("end"),
+                    "all_day": is_all_day1,
+                },
+                "event2": {
+                    "summary": event2.get("summary"),
+                    "start": event2.get("start"),
+                    "end": event2.get("end"),
+                    "all_day": is_all_day2,
+                },
+                "conflict_type": (
+                    "all_day_overlap"
+                    if (is_all_day1 or is_all_day2)
+                    else "time_overlap"
+                ),
+            }
 
+        conflicts, warnings = self._collect_conflicts(found, include_all_day, describe)
         return {
             "period": f"{now.date().isoformat()} to {week_later.date().isoformat()}",
             "conflicts": conflicts,
@@ -1828,15 +1846,19 @@ Events matching the search query in:
             **self._truncation(warnings),
         }
 
-    def _overlapping_pairs(
-        self, found: dict[str, Any], include_all_day: bool
-    ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[str]]:
-        """Pairs of events that overlap in time, and the query's warnings.
+    def _collect_conflicts(
+        self,
+        found: dict[str, Any],
+        include_all_day: bool,
+        describe: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None],
+        copies: int = 1,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """What ``describe`` returns for each overlapping pair, and the warnings.
 
         ``found`` is a ``query_events`` result. Its events are sorted by start, so the
         search for an event ends at the first one that starts after it is over. Busy
-        calendars can still overlap quadratically: at most MAX_CONFLICT_PAIRS pairs
-        are returned, with a warning when there are more.
+        calendars can still overlap quadratically: at most MAX_CONFLICT_PAIRS pairs are
+        looked at, and the search ends when ``copies`` of the conflicts fill the result.
         """
         spans = []
         for event in found["events"]:
@@ -1858,28 +1880,27 @@ Events matching the search query in:
 
         limit = expansion.MAX_CONFLICT_PAIRS
         warnings = list(found["warnings"])
-        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        chars = 0
-        for pair in overlapping():
-            # An analyzed conflict is listed twice: by time and by severity.
-            chars += 2 * sum(
-                expansion.text_size({"id": event["uid"], "summary": event["summary"]})
-                for event in pair
-            )
-            if chars > self.max_result_chars:
-                warnings.append(
-                    "some conflicts were left out, the result is too large "
-                    "(ICAL_MAX_RESULT_CHARS)"
-                )
-                break
-            if len(pairs) == limit:
+        conflicts: list[dict[str, Any]] = []
+        size = 0
+        for count, pair in enumerate(overlapping()):
+            if count == limit:
                 warnings.append(
                     f"More than {limit} overlapping pairs of events: only the first "
                     f"{limit} were checked for conflicts"
                 )
                 break
-            pairs.append(pair)
-        return pairs, warnings
+            conflict = describe(*pair)
+            if conflict is None:
+                continue
+            size += copies * expansion.json_size(conflict)
+            if size > self.max_result_chars:
+                warnings.append(
+                    "some conflicts were left out, the result is too large "
+                    "(ICAL_MAX_RESULT_CHARS)"
+                )
+                break
+            conflicts.append(conflict)
+        return conflicts, warnings
 
     def analyze_calendar_conflicts(
         self,
@@ -1908,35 +1929,38 @@ Events matching the search query in:
         )
 
         events = found["events"]
-        pairs, warnings = self._overlapping_pairs(found, include_all_day)
-        conflicts = []
 
-        for event1, event2 in pairs:
+        def describe(
+            event1: dict[str, Any], event2: dict[str, Any]
+        ) -> dict[str, Any] | None:
             is_all_day1 = self._is_all_day_event(event1)
             is_all_day2 = self._is_all_day_event(event2)
             # Skip if both are all-day events
             if is_all_day1 and is_all_day2:
-                continue
+                return None
 
             # Check for overlap
             conflict_info = self._analyze_event_overlap(
                 event1, event2, is_all_day1, is_all_day2
             )
-
             if (
-                conflict_info
-                and conflict_info["overlap_minutes"] >= min_overlap_minutes
+                conflict_info is None
+                or conflict_info["overlap_minutes"] < min_overlap_minutes
             ):
-                # Add severity level
-                conflict_info["severity"] = self._determine_conflict_severity(
-                    conflict_info, event1, event2
-                )
+                return None
 
-                # Filter by severity threshold
-                if self._meets_severity_threshold(
-                    conflict_info["severity"], severity_threshold
-                ):
-                    conflicts.append(conflict_info)
+            # Add severity level
+            severity = self._determine_conflict_severity(conflict_info, event1, event2)
+            conflict_info["severity"] = severity
+            # Filter by severity threshold
+            if not self._meets_severity_threshold(severity, severity_threshold):
+                return None
+            return conflict_info
+
+        # Each conflict is listed twice: by time and by severity.
+        conflicts, warnings = self._collect_conflicts(
+            found, include_all_day, describe, copies=2
+        )
 
         # Group conflicts by severity
         conflicts_by_severity = {

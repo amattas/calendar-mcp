@@ -6,13 +6,17 @@ that walk very long (``FREQ=SECONDLY`` since 2000) or its result huge.
 ``expand_events`` bounds the work and the result per feed, and says what it left out
 instead of dropping it silently.
 
+The size of a result is measured as JSON in UTF-8, as it is sent, and collecting stops at
+the first event that does not fit. Nothing larger is ever built.
+
 These limits are checked between steps, so they hold only while each step is cheap.
 ``feed_filter`` guarantees that when the feed is loaded, by refusing other rules.
 """
 
+import json
 import logging
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -20,7 +24,7 @@ from typing import Any
 import recurring_ical_events
 from dateutil.rrule import rrulestr
 from icalendar import Calendar, Component
-from recurring_ical_events import ComponentsWithName, Occurrence, Series
+from recurring_ical_events import ComponentsWithName, Series
 
 from .feed_filter import MAX_RULE_LENGTH, MAX_RULE_TIMES
 
@@ -29,10 +33,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_QUERY_DAYS = 366
 DEFAULT_MAX_OCCURRENCES_PER_EVENT = 2_000
 DEFAULT_MAX_OCCURRENCES_PER_FEED = 10_000
-# Characters of event text in one tool result.
-DEFAULT_MAX_RESULT_CHARS = 10_000_000
-# What an event adds to a result besides its text: the keys, times and feed fields.
-_EVENT_OVERHEAD_CHARS = 500
+# The events or conflicts of one tool result, as json_size counts them.
+DEFAULT_MAX_RESULT_CHARS = 1_000_000
 # Occurrences walked from DTSTART to the end of the range, per rule: about a year of
 # a per-minute rule, 57 years of an hourly one.
 MAX_RULE_STEPS = 500_000
@@ -51,9 +53,9 @@ class ExpansionGuard:
 
     per_event: int
     per_feed: int
-    max_chars: int = DEFAULT_MAX_RESULT_CHARS
+    max_size: int = DEFAULT_MAX_RESULT_CHARS
     occurrences: int = 0
-    chars: int = 0
+    size: int = 0
     _cut: set[str] = field(default_factory=set)
     _omitted_rules: int = 0
     _omitted_events: int = 0
@@ -76,16 +78,16 @@ class ExpansionGuard:
         self.occurrences += 1
         return True
 
-    def admit_text(self, event: dict[str, Any]) -> bool:
-        """Count the text of an event for the result; False if there is no room."""
-        size = text_size(event)
-        if self.chars + size > self.max_chars:
+    def admit_event(self, event: dict[str, Any]) -> bool:
+        """Count an event for the result; False if there is no room, so stop here."""
+        size = json_size(event)
+        if self.size + size > self.max_size:
             self._cut.add(
                 "some events were left out, the result is too large "
                 "(ICAL_MAX_RESULT_CHARS)"
             )
             return False
-        self.chars += size
+        self.size += size
         return True
 
     def cut_event(self) -> None:
@@ -114,15 +116,9 @@ class ExpansionGuard:
         return warnings
 
 
-def text_size(event: dict[str, Any]) -> int:
-    """About how many characters an event takes in a result."""
-    size = _EVENT_OVERHEAD_CHARS
-    for value in event.values():
-        if isinstance(value, str):
-            size += len(value)
-        elif isinstance(value, list):
-            size += sum(len(item) + 4 for item in value)
-    return size
+def json_size(value: Any) -> int:
+    """The bytes a value takes in a result: as JSON, in UTF-8."""
+    return len(json.dumps(value, ensure_ascii=False).encode())
 
 
 def _is_safe_rule(rule: str) -> bool:
@@ -242,14 +238,15 @@ def _guarded_series(guard: ExpansionGuard) -> Callable[[Sequence[Any]], Any]:
             self._components = components
             self.recurs = len(components) > 1 or components[0].has_recurrence_rules()
 
-        def between(self, start: Any, stop: Any) -> Generator[Occurrence]:
+        def between(self, start: Any, stop: Any) -> Generator[Component]:
             if guard.out_of_time():
                 return
             try:
                 for occurrence in GuardedSeries(self._components).between(start, stop):
                     if guard.out_of_time() or not guard.admit():
                         return
-                    yield occurrence
+                    # The library would build all of them, and only then return.
+                    yield occurrence.as_component(keep_recurrence_attributes=False)
             except Exception as exc:  # one bad event must not hide the others
                 logger.debug("Event omitted (%s)", type(exc).__name__)
                 guard.omit_event()
@@ -259,12 +256,14 @@ def _guarded_series(guard: ExpansionGuard) -> Callable[[Sequence[Any]], Any]:
 
 def expand_events(
     calendar: Calendar, start: datetime, end: datetime, guard: ExpansionGuard
-) -> list[Component]:
+) -> Iterator[Component]:
     """Every event occurrence between ``start`` and ``end``, within the guard's limits.
 
-    Single events come first, so that recurring ones cannot use up their time.
+    Single events come first, so that recurring ones cannot use up their time. Each is
+    built when the caller asks for it, not before as the library's ``between`` does.
     """
     events = ComponentsWithName("VEVENT", series=_guarded_series(guard))  # type: ignore[arg-type]
     query = recurring_ical_events.of(calendar, components=[events])
     query.series.sort(key=lambda series: series.recurs)  # type: ignore[attr-defined]
-    return list(query.between(start, end))
+    series: list[Any] = query.series  # DeferredSeries
+    return (event for each in series for event in each.between(start, end))
