@@ -33,8 +33,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_QUERY_DAYS = 366
 DEFAULT_MAX_OCCURRENCES_PER_EVENT = 2_000
 DEFAULT_MAX_OCCURRENCES_PER_FEED = 10_000
-# The events or conflicts of one tool result, as json_size counts them.
-DEFAULT_MAX_RESULT_CHARS = 1_000_000
+# The events or conflicts of one tool result, as json_size counts them. It is sent twice,
+# as structured content and as text, which is JSON within JSON and up to twice as long.
+# So three times this, and little else, has to stay below the 1 MiB at which the MCP
+# client for Python aborts an event of the stream.
+DEFAULT_MAX_RESULT_CHARS = 300_000
 # Occurrences walked from DTSTART to the end of the range, per rule: about a year of
 # a per-minute rule, 57 years of an hourly one.
 MAX_RULE_STEPS = 500_000
@@ -99,8 +102,19 @@ class ExpansionGuard:
     def omit_rule(self) -> None:
         self._omitted_rules += 1
 
-    def omit_event(self) -> None:
+    def omit_event(self, reason: Exception) -> None:
+        # The type only: the text can quote the feed.
+        logger.debug("Event omitted (%s)", type(reason).__name__)
         self._omitted_events += 1
+
+    def attempt[*A, T](self, step: Callable[[*A], T], *args: *A) -> T | None:
+        """What ``step`` makes of one event. If it fails, None, and the event is counted
+        as omitted: one bad event must not hide the others."""
+        try:
+            return step(*args)
+        except Exception as exc:
+            self.omit_event(exc)
+            return None
 
     def warnings(self) -> list[str]:
         """What is missing from the result, for the client; empty if nothing is."""
@@ -257,9 +271,8 @@ def _guarded_series(guard: ExpansionGuard) -> Callable[[Sequence[Any]], Any]:
                         return
                     # The library would build all of them, and only then return.
                     yield occurrence.as_component(keep_recurrence_attributes=False)
-            except Exception as exc:  # one bad event must not hide the others
-                logger.debug("Event omitted (%s)", type(exc).__name__)
-                guard.omit_event()
+            except Exception as exc:  # as in guard.attempt
+                guard.omit_event(exc)
 
     return DeferredSeries
 

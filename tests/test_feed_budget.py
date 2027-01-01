@@ -5,6 +5,8 @@ import gc
 import json
 import logging
 import os
+import random
+import re
 import resource
 import subprocess
 import sys
@@ -12,14 +14,19 @@ import threading
 import tracemalloc
 import weakref
 from collections import Counter
+from dataclasses import replace
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from dateutil.rrule import YEARLY
 from fastmcp import Client, FastMCP
-from icalendar import Calendar
+from icalendar import Calendar, use_zoneinfo
+from icalendar.prop import vBroken
+from icalendar.timezone import tzp
 
 from src import server
-from src.services import feed_budget, feed_filter, ical
+from src.services import feed_budget, feed_check, feed_filter, ical
 from src.services.feed_budget import BYTES_PER_UNIT, CostBudget, MemoryCheck
 from src.services.feed_fetch import FeedFetchError
 from src.services.ical import CalendarFeed, MultiCalendarService
@@ -86,6 +93,7 @@ def test_cost_of_an_events_lines(monkeypatch, lines, cost):
         ("DTEND:20260102T250000", None),
         ("DTEND:00010101T000000", None),  # overflows when it is converted to UTC
         ("DTEND;TZID=a^b:20260102T110000", None),
+        ("DTEND;TZID=a\u2028b:20260102T110000", None),
         (
             "RDATE:20260103T100000Z,x,20260104T100000Z/PT1H,",
             "RDATE:20260103T100000Z|RDATE;VALUE=PERIOD:20260104T100000Z/P0DT1H0M0S",
@@ -110,10 +118,19 @@ def test_cost_of_an_events_lines(monkeypatch, lines, cost):
         ("SEQUENCE:007", "SEQUENCE:7"),
         ("SEQUENCE:1e9", None),
         ("LOCATION;LANGUAGE=en:a\\, b\\N\x07\\x;c", "LOCATION:a\\, b\\n\\\\x\\;c"),
+        ("LOCATION:a\u2028b\u2029c\x85\x0b\x1cd", "LOCATION:a\\nb\\ncd"),
         ("ATTENDEE;CN=a:mailto:a@b.c", "ATTENDEE:mailto:a@b.c"),
+        # The library refuses a line break in an address, in any form.
+        ("ATTENDEE:\\n a@b.c\\n", "ATTENDEE:a@b.c"),
+        ("ATTENDEE:a\\nb", None),
+        ("ATTENDEE:\\n", None),
+        ("ORGANIZER:a\u2028b", None),
+        ("ORGANIZER:\\N", None),
         ("CATEGORIES;VALUE=RECUR:a\\,b,,c", "CATEGORIES:a\\,b,c"),
         ("RRULE;X=y:byday=+1MO;FREQ=MONTHLY;COUNT=05",
          "RRULE:BYDAY=+1MO;FREQ=MONTHLY;COUNT=5"),
+        ("RRULE:FREQ=DAILY;UNTIL=20260302T235960Z",
+         "RRULE:FREQ=DAILY;UNTIL=20260302T235959Z"),
     ],
 )  # fmt: skip
 def test_values_are_written_again_or_dropped(line, written):
@@ -133,6 +150,7 @@ def test_values_are_written_again_or_dropped(line, written):
         ["DTSTART;VALUE=RECUR:FREQ=DAILY"],
         [START, "RECURRENCE-ID:x"],
         [START, "RECURRENCE-ID:"],
+        [START, "RECURRENCE-ID;RANGE=THISANDFUTURE:x"],
         [START, 'RECURRENCE-ID;TZID="a:20260102T100000'],
     ],
 )
@@ -207,11 +225,205 @@ SHAPES = {
             ("CATEGORIES", ",".join("a" * 3_900)),
         )
     },
+    "broken-addresses": (20, lambda n: _events(
+        n, "ORGANIZER:\\n", *["ATTENDEE:\\n", "ATTENDEE:a\\nb", "ATTENDEE:\u2028"] * 200
+    )),
+    "leap-seconds": (200, lambda n: _events(
+        n, *["RRULE:FREQ=DAILY;UNTIL=20260302T235960"] * 10,
+        "DTEND:20260102T235960", *["EXDATE:20260302T235960"] * 20,
+    )),
     "malformed": (400, lambda n: _events(
         n, "DTEND:x", "SEQUENCE:x", "DURATION:x", "RDATE:x", "EXDATE:x",
         "RDATE;VALUE=PERIOD:20260105T000000/x", "RRULE:x",
     )),
 }  # fmt: skip
+
+
+def _written_zones(text):
+    """Per zone of an emitted text: what each observance says, read without a library."""
+    zones = []
+    for block in text.split("BEGIN:VTIMEZONE\r\n")[1:]:
+        zone = []
+        for line in block.split("END:VTIMEZONE")[0].split("\r\n"):
+            name, _, value = line.partition(":")
+            if name == "BEGIN":
+                zone.append(
+                    {"daylight": value == "DAYLIGHT", "rules": 0, "dates": set()}
+                )
+            elif name.startswith("TZOFFSET"):
+                hours, minutes, seconds = value[1:3], value[3:5], value[5:] or 0
+                offset = timedelta(
+                    hours=int(hours), minutes=int(minutes), seconds=int(seconds)
+                )
+                zone[-1][name] = -offset if value[0] == "-" else offset
+            elif name in ("DTSTART", "RDATE"):
+                zone[-1]["dates"].add(datetime.fromisoformat(value))
+            elif name == "RRULE":
+                zone[-1]["rules"] += 1
+        zones.append(zone)
+    return zones
+
+
+def _built_zone(zone):
+    assert all(
+        rule._freq == YEARLY for part in zone._comps for rule in part.rrule._rrule
+    )
+    return [
+        {
+            "daylight": part.isdst,
+            "TZOFFSETFROM": part.tzoffsetfrom,
+            "TZOFFSETTO": part.tzoffsetto,
+            "rules": len(part.rrule._rrule),
+            "dates": set(part.rrule._rdate),
+        }
+        for part in zone._comps
+    ]
+
+
+def _assert_read_as_written(body):
+    """What the libraries make of an emitted text is what the filter wrote: each line is
+    one property, none is broken, and dateutil has the same zones."""
+    filtered = feed_filter.filter_feed(body, 50_000)
+    assert filtered.text.splitlines() == filtered.text.split("\r\n")[:-1]
+    use_zoneinfo()
+    calendar = Calendar.from_ical(filtered.text)
+    lines = 0
+    for component in calendar.walk():
+        assert not component.errors
+        lines += 2
+        for value in component.values():
+            values = value if isinstance(value, list) else [value]
+            assert not any(isinstance(each, vBroken) for each in values)
+            lines += len(values)
+    assert lines == len(filtered.text.splitlines()) - 1  # and an empty one
+    written = _written_zones(filtered.text)
+    for zone in calendar.walk("VTIMEZONE"):
+        built = tzp.timezone(zone["TZID"])
+        if hasattr(built, "_comps"):  # not one that the system knows
+            assert _built_zone(built) in written
+    assert feed_check.find_problem(calendar, filtered) is None
+
+
+_PIECES = [
+    *"abc \\\"';,:=^%|\t\r\xa0\xad\u200b\ufeff\x00\x0b\x0c\x1c\x1d\x1e\x7f\x85\u2028\u2029",
+    "\\n", "\\N", "\\\\", "\\;", "\\,", "\n ", "\r\n\t", "^n", "%0A", EMOJI, "\u4e00",
+    "BEGIN:DAYLIGHT", "END:DAYLIGHT", "END:VEVENT", "RRULE:FREQ=SECONDLY", ";VALUE=RECUR",
+    "DTSTART:19710101T000000", "TZOFFSETFROM:+0000", "TZOFFSETTO:+0100",
+]  # fmt: skip
+_DAYS = [
+    "00010101",
+    "99991231",
+    "20260230",
+    "20240229",
+    "19000101",
+    "2026010",
+    "16010101",
+]
+_CLOCKS = [
+    "",
+    "T000000",
+    "T235959",
+    "T235960",
+    "T240000",
+    "T235960Z",
+    "T000000Z",
+    "T1000",
+]
+_DURATIONS = [
+    "P0D",
+    "-P1W",
+    "P36525D",
+    "P36526D",
+    "PT36500H",
+    "P1DT",
+    "-P1DT1S",
+    "pt1h",
+]
+_OFFSETS = ["+0000", "-0000", "+2400", "-2359", "+235959", "+1", "+0160", "-045602"]
+_NUMBERS = [
+    "0",
+    "1",
+    "-1",
+    "5",
+    "53",
+    "-53",
+    "366",
+    "-366",
+    "60",
+    "24",
+    "01",
+    "999999999",
+]
+_PARTS = [
+    "INTERVAL", "COUNT", "BYMONTH", "BYMONTHDAY", "BYYEARDAY", "BYWEEKNO", "BYHOUR",
+    "BYMINUTE", "BYSECOND", "BYSETPOS",
+]  # fmt: skip
+
+
+def _random_feed(seed):
+    """Values at the edges of every grammar, and text made to break out of its line."""
+    rng = random.Random(seed)
+    pick = rng.choice
+
+    def text():
+        return "".join(rng.choices(_PIECES, k=rng.randint(0, 9)))
+
+    def time():
+        return pick(_DAYS) + pick(_CLOCKS)
+
+    def rule():
+        parts = [pick(["FREQ=DAILY", "FREQ=YEARLY", "FREQ=MONTHLY", "FREQ=HOURLY"])]
+        for _ in range(rng.randint(0, 2)):
+            parts.append(
+                pick([
+                    f"UNTIL={time()}",
+                    f"BYDAY={pick(['', '1', '-1', '+2', '-53'])}{pick(['MO', 'SU'])}",
+                    f"{pick(_PARTS)}={','.join(rng.choices(_NUMBERS, k=rng.randint(1, 2)))}",
+                ])
+            )  # fmt: skip
+        return ";".join(rng.sample(parts, len(parts)))
+
+    def dated(name, value):
+        zone = pick(["", ";TZID=UTC", f";TZID={names[0]}", f';TZID="{names[1]}"'])
+        return f"{name}{zone}{pick(['', ';VALUE=DATE', ';VALUE=RECUR'])}:{value}"
+
+    names = [pick(["Z", "\ufeff", text()]), "x" + text()]
+    zones = []
+    for name in names:
+        zones += ["BEGIN:VTIMEZONE", f"TZID:{name}"]
+        for part in ("STANDARD", "DAYLIGHT"):
+            recurrence = pick([[], [f"RRULE:{rule()}"], [f"RDATE:{time()},{time()}"]])
+            zones += [
+                f"BEGIN:{part}", f"DTSTART:{pick(_DAYS[3:])}T020000", f"TZNAME:{text()}",
+                f"TZOFFSETFROM:{pick(_OFFSETS)}", f"TZOFFSETTO:{pick(_OFFSETS)}",
+                *recurrence, f"END:{part}",
+            ]  # fmt: skip
+        zones += ["END:VTIMEZONE"]
+    events = [
+        "\r\n".join([
+            "BEGIN:VEVENT", dated("DTSTART", f"20260102{pick(_CLOCKS)}"),
+            *(f"{name}:{text()}" for name in (
+                "UID", "SUMMARY", "DESCRIPTION", "LOCATION", "STATUS", "ORGANIZER",
+                "ATTENDEE", "ATTENDEE", "CATEGORIES",
+            )),
+            dated("DTEND", time()), f"DURATION:{pick(_DURATIONS)}", f"RRULE:{rule()}",
+            f"SEQUENCE:{pick(_NUMBERS)}", dated("EXDATE", f"{time()},{time()}"),
+            dated("RDATE", f"{time()},{time()}/{pick([time(), pick(_DURATIONS)])}"),
+            *pick([[], [dated("RECURRENCE-ID;RANGE=THISANDFUTURE", time())]]),
+            *pick([[], [dated("RECURRENCE-ID", time())]]),
+            "END:VEVENT",
+        ])
+        for _ in range(4)
+    ]  # fmt: skip
+    return _calendar(f"X-WR-CALNAME:{text()}", f"NAME:{text()}", *zones, *events)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_libraries_read_what_was_written(seed):
+    """Whatever the feed holds. icalendar is not the only reader: it hands time zones to
+    dateutil, which splits lines at more characters."""
+    for i in range(40):
+        _assert_read_as_written(_random_feed(seed * 1_000 + i))
 
 
 @pytest.mark.parametrize("shape", SHAPES)
@@ -228,19 +440,27 @@ def test_cost_covers_the_memory_of_a_load(shape):
     finally:
         tracemalloc.stop()
     assert peak <= feed.cost * BYTES_PER_UNIT
+    _assert_read_as_written(body)
 
 
+# Each kind by an ordinary value, and by those that a library is most likely to choke on:
+# the limits of the grammar, and what is changed on the way (escapes, second 60).
 _VALUES = {
-    feed_filter.TEXT: ["a"],
-    feed_filter.ADDRESS: ["a"],
-    feed_filter.INTEGER: ["1"],
-    feed_filter.DURATION: ["PT1H"],
-    feed_filter.DATE: ["20260102"],
-    feed_filter.DATE_TIME: ["20260102T100000", "20260102T100000Z"],
-    feed_filter.PERIOD: ["20260102T100000/PT1H", "20260102T100000/20260102T110000"],
-    feed_filter.OFFSET: ["+0100"],
+    feed_filter.TEXT: ["a", "\\n", '\\\\\\;\\"\u2028^n'],
+    feed_filter.ADDRESS: ["a", '\\n\\\\\\;\\":\\n'],
+    feed_filter.INTEGER: ["1", "-999999999"],
+    feed_filter.DURATION: ["PT1H", "-P36499DT23H59M59S"],
+    feed_filter.DATE: ["20260102", "00010101"],
+    feed_filter.DATE_TIME: ["20260102T100000", "20260102T100000Z", "20260102T235960"],
+    feed_filter.PERIOD: [
+        "20260102T100000/PT1H",
+        "20260102T100000/20260102T110000",
+        "20260102T235960/20260102T235960",
+    ],
+    feed_filter.OFFSET: ["+0100", "-235959"],
     feed_filter.RULE: [
         "FREQ=YEARLY;COUNT=2",
+        "FREQ=YEARLY;UNTIL=20300302T235960Z",
         "FREQ=YEARLY;COUNT=9;INTERVAL=2;WKST=MO;BYMONTH=1;BYDAY=1MO;BYHOUR=1;BYMINUTE=2",
         "FREQ=YEARLY;COUNT=2;BYMONTHDAY=" + ",".join(map(str, range(1, 32))),
     ],
@@ -262,7 +482,9 @@ def _lines_to_measure():
     """Every kind of line that can be written, alone and with many items."""
     for (component, name, kind), weight in feed_filter.WEIGHTS.items():
         for value in _VALUES[kind]:
-            if component in ("STANDARD", "DAYLIGHT") and value.endswith(("Z", "31")):
+            if component in ("STANDARD", "DAYLIGHT") and (
+                (kind == feed_filter.DATE_TIME and value.endswith("Z")) or "," in value
+            ):
                 continue  # local times and short rules only
             line = f"{name}:{value}"
             yield pytest.param(
@@ -438,7 +660,7 @@ def test_feed_that_takes_more_memory_than_its_cost_is_discarded(
             monkeypatch.setattr(feed_budget, "_BLOCKS_PER_UNIT", 0)
             monkeypatch.setattr(feed_budget, "_SPARE_BLOCKS", -(10**9))
         else:
-            peaks = iter([0, 2 * COST * BYTES_PER_UNIT + 128 * 2**20 + 1])
+            peaks = iter([0, COST * BYTES_PER_UNIT + 64 * 2**20 + 1])
             monkeypatch.setattr(MemoryCheck, "_peak_bytes", lambda _: next(peaks))
         [result] = service.refresh_all_calendars()["results"]
     assert result["status"] == "error"
@@ -451,10 +673,10 @@ def test_feed_that_takes_more_memory_than_its_cost_is_discarded(
 @pytest.mark.parametrize(
     ("make", "exceeded"),
     [
-        (lambda: [object() for _ in range(1_100_000)], True),
-        (lambda: [object() for _ in range(900_000)], False),
+        (lambda: [object() for _ in range(400_000)], True),
+        (lambda: [object() for _ in range(200_000)], False),
         (
-            lambda: [cycle.append(cycle) for cycle in ([] for _ in range(1_100_000))],
+            lambda: [cycle.append(cycle) for cycle in ([] for _ in range(400_000))],
             False,
         ),
     ],
@@ -467,14 +689,86 @@ def test_memory_check_counts_objects_in_use(no_gc, make, exceeded):
     del kept
 
 
-def test_failed_parse_returns_its_reservation(budget):
-    feed = CalendarFeed("https://example.com/x")
-    with (
-        patch("src.services.ical.Calendar.from_ical", side_effect=ValueError),
-        pytest.raises(ValueError),
-    ):
-        _load(feed, 2 * COST)
-    assert budget.held == 0
+_ZONE = (
+    "BEGIN:VTIMEZONE\r\nTZID:{}\r\nBEGIN:STANDARD\r\nDTSTART:20200101T000000\r\n"
+    "TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0000\r\n{}END:STANDARD\r\nEND:VTIMEZONE\r\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("SUMMARY:a", "SUMMARY:a\r\nATTENDEE:a\\nb"),
+        ("SUMMARY:a", "SUMMARY:a\r\nRRULE:FREQ=DAILY;UNTIL=20260302T235960"),
+        ("SUMMARY:a", "SUMMARY a"),  # only the event knows: no value is broken
+        ("SUMMARY:a", "SUMMARY:a\r\nLOCATION:b"),
+        ("SUMMARY:a", "SUMMARY:a\r\nDTSTART:20260102T100000Z"),
+        ("SUMMARY:a", "X:a\r\nEND:VEVENT\r\nBEGIN:VEVENT"),
+        ("Zone", ("Zone\u2028LAST-MODIFIED:x\u2028BEGIN:DAYLIGHT\u2028DTSTART:19710101T000000"
+                 "\u2028TZOFFSETFROM:+0000\u2028TZOFFSETTO:+0100\u2028END:DAYLIGHT")),
+        ("END:STANDARD", "RRULE:FREQ=SECONDLY\r\nEND:STANDARD"),
+        ("FREQ=YEARLY", "FREQ=SECONDLY"),
+        ("19990101", "19980101"),
+        ("TZOFFSETTO:+0000", "TZOFFSETTO:+0030"),
+        ("BEGIN:VEVENT", "BEGIN:VEVENT\r\nBEGIN:VEVENT"),  # not even a calendar
+    ],
+    ids=[
+        "broken-value", "broken-rule", "line-without-value", "more-lines", "repeated",
+        "more-events", "more-observances", "more-rules", "other-rule", "other-date", "other-offset",
+        "unbalanced",
+    ],
+)  # fmt: skip
+def test_feed_that_is_not_read_as_written_is_refused(
+    monkeypatch, budget, no_gc, old, new
+):
+    """The last line of defence, for the next gap in the filter: its result is changed
+    here. The old calendar stays, and the new one is freed before its budget is."""
+    body = _calendar(
+        *_ZONE.format(
+            "Zone", "RRULE:FREQ=YEARLY;UNTIL=20300101T000000Z\r\n"
+        ).splitlines(),
+        *_ZONE.format("Dates", "RDATE:19990101T000000\r\n").splitlines(),
+        _vevent("a", START),
+    )
+    with patch("src.services.ical.FeedDownloader.fetch", return_value=body):
+        service = MultiCalendarService([{"url": "https://h.example/secret"}])
+        service.stop()
+        [feed] = service.feeds.values()
+        previous, held = feed.calendar, budget.held
+        assert previous is not None
+
+        def filter_with_a_gap(*args):
+            filtered = feed_filter.filter_feed(*args)
+            changed = filtered.text.replace(old, new, 1)
+            assert changed != filtered.text
+            return replace(filtered, text=changed)
+
+        parsed = []
+        parse = Calendar.from_ical
+
+        def keep_track(text):
+            calendar = parse(text)
+            parsed.append(weakref.ref(calendar))
+            return calendar
+
+        monkeypatch.setattr(ical, "filter_feed", filter_with_a_gap)
+        monkeypatch.setattr(ical.Calendar, "from_ical", keep_track)
+        [result] = service.refresh_all_calendars()["results"]
+    assert result["status"] == "error"
+    assert re.search("not read as it was written|ValueError", result["error"])
+    assert feed.calendar is previous
+    assert budget.held == held
+    assert all(calendar() is None for calendar in parsed)
+    found = service.get_events_between_resource("2026-01-02", "2026-01-03")
+    assert found["events_count"] == 1
+    assert "the last refresh failed" in found["warnings"][0]
+
+
+def test_line_that_breaks_is_never_written(monkeypatch):
+    """Even if a grammar lets it through: checked where lines are written."""
+    monkeypatch.setattr(feed_filter, "_clean", lambda text: text)
+    with pytest.raises(FeedFetchError, match="line break"):
+        feed_filter.filter_feed(_calendar(_vevent("a", START, "STATUS:a\u2028b")), 10)
 
 
 def test_calendar_being_parsed_is_counted(budget):
@@ -554,7 +848,7 @@ def test_cost_is_reported(monkeypatch, caplog, budget):
 FULL = {
     shape: [(shape, 45_000)] * 12 + [(shape, 240_000)]
     for shape in SHAPES
-    if not shape.startswith(("zone-", "zones", "value-"))
+    if not shape.startswith(("zone-", "zones", "value-", "broken-"))
 } | {
     "mixed": [
         *[("properties", 95_000), ("one-emoji", 95_000), ("zoned-dates", 95_000)],
@@ -575,7 +869,7 @@ async def _use(mcp, service, load_all):
             assert not result.is_error
             # As the HTTP transport encodes it. Text in it is JSON within JSON.
             size = len(result.model_dump_json().encode())
-            assert size < 4_000_000
+            assert size < 950_000
 
         for day in (1, 2):
             load_all()

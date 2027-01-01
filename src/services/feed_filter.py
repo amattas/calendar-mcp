@@ -8,15 +8,22 @@ the expansion cannot be the guarantee: code that never yields never reaches it. 
 guess of what a library makes of text that is passed through.
 
 So nothing is passed through. ``filter_feed`` reads each value it knows by a strict
-grammar and writes it again: the library only ever sees lines made here, of the kinds
-listed in ``WEIGHTS``, each with a measured cost. What is not listed, or does not match
-its grammar, is left out and counted for the client. Only recurrence rules whose cost is
-small by construction remain. An event whose rule is refused keeps its first occurrence;
-the other events are not affected.
+grammar and writes it again: icalendar only ever gets lines made here, of the kinds listed
+in ``WEIGHTS``, each with a measured cost. What is not listed, or does not match its
+grammar, is left out and counted for the client. Only recurrence rules whose cost is small
+by construction remain. An event whose rule is refused keeps its first occurrence; the
+other events are not affected.
+
+The costs hold only if each line is read as the one value it was written as, and by every
+reader. icalendar turns a value that it rejects into a larger object, and hands each custom
+time zone as text to dateutil, which splits lines at more characters. So what is written
+here has to be valid for both, and ``feed_check`` compares the result of the parse with it.
 """
 
 import codecs
 import re
+import unicodedata
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -129,10 +136,13 @@ _CHILDREN = {
 }
 # An event without these is not shown: it would appear at a wrong time, or twice.
 _REQUIRED = {"DTSTART", "RECURRENCE-ID"}
-_LIST_PROPERTIES = {"ATTENDEE", "CATEGORIES", "RRULE", "RDATE", "EXDATE"}
+LIST_PROPERTIES = {"ATTENDEE", "CATEGORIES", "RRULE", "RDATE", "EXDATE"}
 _PROPERTIES: dict[str, dict[str, set[str]]] = {}
 for _component, _name, _kind in WEIGHTS:
-    _PROPERTIES.setdefault(_component, {}).setdefault(_name, set()).add(_kind)
+    # THIS_AND_FUTURE is a way to write its property, not one of its own.
+    _PROPERTIES.setdefault(_component, {}).setdefault(
+        _name.partition(";")[0], set()
+    ).add(_kind)
 
 # Every unbounded repetition below is possessive and, over a whole feed, repeats a single
 # character class: the regex engine then keeps no state per repetition. A repeated group
@@ -154,10 +164,15 @@ _CONTINUATION = re.compile(rb"\n[\r\n]*+[ \t]([^\n]*+)")
 _PARAMETERS = re.compile(r'((?:;[^:"]*+(?:"[^"]*+"[^:"]*+)*+)?):(.*)', re.DOTALL)
 # One parameter: its name and its value, still quoted.
 _PARAMETER = re.compile(r';([^=;:"]++)=((?:"[^"]*+"|[^";]++)*+)')
-_TZID = re.compile(r'[^\x00-\x1f\x7f-\x9f"^]{1,255}')  # RFC 6868 escapes start with ^
+MAX_ZONE_NAME_LENGTH = 255
+# What the name of a time zone may be made of, by Unicode category: letters, marks,
+# numbers, punctuation, symbols, spaces, and the direction marks in some of Windows'
+# localized names. No line break is in any of these.
+_ZONE_NAME_CATEGORIES = ("L", "M", "N", "P", "S", "Zs", "Cf")
 _ESCAPE = re.compile(r"\\([\\;,:\"nN])")
 _ESCAPED = str.maketrans({"\\": "\\\\", ";": "\\;", ",": "\\,", "\n": "\\n"})
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # all but tab and newline
+_SEPARATOR = re.compile("[\u2028\u2029]")  # of lines and paragraphs
 _BEYOND_LATIN_1 = re.compile("[^\x00-\xff]")
 _BEYOND_16_BITS = re.compile("[^\x00-\uffff]")
 _CATEGORY = re.compile(r"(?:[^\\,]++|\\.)++", re.DOTALL)
@@ -202,13 +217,31 @@ _ZONE_PARTS = {
 }  # fmt: skip
 
 
+@dataclass(frozen=True)
+class Observance:
+    """A STANDARD or DAYLIGHT as it was written."""
+
+    name: str
+    offset_from: str
+    offset_to: str
+    start: str
+    rule: str
+    dates: tuple[str, ...]
+
+
 @dataclass
 class FilteredFeed:
-    """The text to parse, and what is missing from it, for the client."""
+    """The text to parse, and what is missing from it, for the client.
+
+    ``lines`` and ``zones`` say what the text holds, for ``feed_check``: how often each
+    component (as "BEGIN") and property was written, and each time zone with its name.
+    """
 
     text: str
     warnings: list[str]
     cost: int
+    lines: Counter[tuple[str, str]]
+    zones: list[tuple[str, tuple[Observance, ...]]]
 
 
 @dataclass(frozen=True)
@@ -234,6 +267,8 @@ class _Block:
     changes: int = 0  # VTIMEZONE: offset changes of its observances
     cost: int = 0
     parts: list[str] = field(default_factory=list)
+    lines: Counter[tuple[str, str]] = field(default_factory=Counter)
+    observances: list[Observance] = field(default_factory=list)  # VTIMEZONE
     valid: bool = True
 
     def first(self, name: str) -> str:
@@ -331,7 +366,7 @@ def _date_value(text: str, declared: str, tzid: str) -> _Value | None:
 def _clean(text: str) -> str:
     """A TEXT value without its escapes and control characters, cut if it is long."""
     text = _ESCAPE.sub(lambda m: "\n" if m[1] in "nN" else m[1], text)
-    text = _CONTROL.sub("", text)
+    text = _CONTROL.sub("", _SEPARATOR.sub("\n", text))
     if len(text) > MAX_TEXT_LENGTH:
         text = text[:MAX_TEXT_LENGTH] + TRUNCATION_MARKER
     return text
@@ -341,8 +376,24 @@ def _text(text: str) -> str:
     return _clean(text).translate(_ESCAPED)
 
 
-def _is_time(value: str) -> bool:
-    return _time(value.rstrip("Z") + "Z" if "T" in value else value) is not None
+def _address(text: str) -> str | None:
+    """A CAL-ADDRESS, empty if there is none; None if it has a line break within.
+
+    icalendar rejects that, even escaped. Without the line break it would be another
+    address, so it is not repaired.
+    """
+    text = _clean(text).strip()
+    return None if "\n" in text else text.translate(_ESCAPED)
+
+
+def _is_zone_name(text: str) -> bool:
+    return (
+        0 < len(text) <= MAX_ZONE_NAME_LENGTH
+        and '"' not in text
+        and "^" not in text  # RFC 6868 escapes start with it
+        and "\ufeff" not in text  # dropped on the way to dateutil
+        and all(unicodedata.category(c).startswith(_ZONE_NAME_CATEGORIES) for c in text)
+    )
 
 
 def _rule_parts(rule: str) -> dict[str, list[str]] | None:
@@ -358,9 +409,11 @@ def _rule_parts(rule: str) -> dict[str, list[str]] | None:
             value = _LEADING_ZEROS.sub(r"\1\2", value)
         values = list(dict.fromkeys(value.split(",")))
         if name in _SINGLE_PARTS:
-            valid = bool(_SINGLE_PARTS[name].fullmatch(value)) and (
-                name != "UNTIL" or _is_time(value)
-            )
+            valid = bool(_SINGLE_PARTS[name].fullmatch(value))
+            if valid and name == "UNTIL":
+                until = _time(value)
+                valid = until is not None
+                values = [until[1]] if until else []
         elif name == "FREQ":
             valid = value in _SUB_DAILY or value in _MAX_SET_POSITIONS
         elif name == "BYDAY":
@@ -461,6 +514,7 @@ class _Filter:
         self._dropped_ranges = 0
         self._stack = [_Block("")]
         self._skipped = 0  # depth inside a component that is left out
+        self._zones: list[tuple[str, tuple[Observance, ...]]] = []
 
     def run(self, body: bytes) -> FilteredFeed:
         for name, value in _content_lines(body):
@@ -470,9 +524,12 @@ class _Filter:
                 self._end()
             elif not self._skipped:
                 self._property(name, value)
-        text = "".join([*self._stack[0].parts, "\r\n"])
+        root = self._stack[0]
+        text = "".join([*root.parts, "\r\n"])
         text_cost = len(text) * _width(text) // COST_TEXT_BYTES
-        return FilteredFeed(text, self._warnings(), self._stack[0].cost + text_cost)
+        return FilteredFeed(
+            text, self._warnings(), root.cost + text_cost, root.lines, self._zones
+        )
 
     def _begin(self, name: str) -> None:
         if self._skipped or name not in _CHILDREN.get(self._stack[-1].name, ()):
@@ -504,8 +561,16 @@ class _Filter:
             self._observance(parent, block)
 
     def _write(self, parent: _Block, block: _Block, cost: int) -> None:
-        """Add a finished component to its parent. The only place that writes lines."""
+        """Add a finished component to its parent. The only place that writes lines.
+
+        Raises FeedFetchError if a line would be more than one for any reader: str knows
+        more line breaks than RFC 5545, and dateutil splits with it. No value that gets
+        here should hold one.
+        """
         lines = [f"BEGIN:{block.name}\r\n"]
+        written = parent.lines
+        written.update(block.lines)
+        written[block.name, "BEGIN"] += 1
         for name, values in block.values.items():
             for value in values:
                 line = THIS_AND_FUTURE if value.future else name
@@ -517,7 +582,11 @@ class _Filter:
                 if value.tzid:
                     parameters += f';TZID="{value.tzid}"'
                     cost += COST_TZID
-                lines.append(f"{line}{parameters}:{value.text}\r\n")
+                written[block.name, name] += 1
+                content = f"{line}{parameters}:{value.text}"
+                if len(content.splitlines()) != 1:
+                    raise FeedFetchError(f"a line break in a value of {name}")
+                lines.append(f"{content}\r\n")
         text = "".join([*lines, *block.parts, f"END:{block.name}\r\n"])
         parent.cost += block.cost + cost
         # Zones first: the library parses a feed twice if an event precedes its zone.
@@ -529,7 +598,7 @@ class _Filter:
     def _property(self, name: str, text: str) -> None:
         block = self._stack[-1]
         kinds = _PROPERTIES.get(block.name, {}).get(name)
-        if kinds is None or (name in block.values and name not in _LIST_PROPERTIES):
+        if kinds is None or (name in block.values and name not in LIST_PROPERTIES):
             return  # unknown, or not the first one
         match = _PARAMETERS.fullmatch(text)
         if match is None:
@@ -546,8 +615,11 @@ class _Filter:
         elif TEXT in kinds:
             block.values[name] = [_Value(TEXT, _text(value))]
         elif ADDRESS in kinds:
-            if value := _text(value.strip()):
-                block.values[name] = [_Value(ADDRESS, value)]
+            address = _address(value)
+            if address is None:
+                self._drop_value(block, name)
+            elif address:
+                block.values[name] = [_Value(ADDRESS, address)]
         else:
             self._number(block, name, value.strip())
 
@@ -585,12 +657,12 @@ class _Filter:
             elif parameter == "RANGE" and name == "RECURRENCE-ID":
                 future = value.upper() == "THISANDFUTURE"
                 self._dropped_ranges += not future
-        several = name in _LIST_PROPERTIES
+        several = name in LIST_PROPERTIES
         if several:
             block.dates += text.count(",") + 1
             if block.dates > MAX_DATES_PER_EVENT:
                 return  # the event, or the zone, is checked when it ends
-        usable = not tzid or _TZID.fullmatch(tzid) is not None
+        usable = not tzid or _is_zone_name(tzid)
         by_kind: dict[str, list[_Value]] = {}
         for item in text.split(",") if several else [text]:
             value_ = _date_value(item, declared, tzid) if usable else None
@@ -619,15 +691,19 @@ class _Filter:
 
     def _entry(self, block: _Block, name: str, value: str) -> None:
         """One attendee, or a line of categories (all of them become one line)."""
-        entries = (
-            [value.strip()]
-            if name == "ATTENDEE"
-            else [match[0] for match in _CATEGORY.finditer(value)]
-        )
+        if name == "ATTENDEE":
+            address = _address(value)
+            if address is None:
+                self._drop_value(block, name)
+            entries = [address] if address else []
+        else:
+            entries = [match[0] for match in _CATEGORY.finditer(value)]
         room = min(
             MAX_ENTRIES_PER_EVENT - block.entries, MAX_ENTRIES_PER_FEED - self._entries
         )
-        kept = [text for entry in entries[: max(room, 0)] if (text := _text(entry))]
+        kept = entries[: max(room, 0)]
+        if name == "CATEGORIES":
+            kept = [text for entry in kept if (text := _text(entry))]
         block.entries += len(kept)
         self._entries += len(kept)
         self._dropped_entries += max(len(entries) - max(room, 0), 0)
@@ -664,14 +740,16 @@ class _Filter:
 
     def _zone(self, parent: _Block, block: _Block) -> None:
         self._zone_changes += block.changes
+        name = _clean(block.first("TZID"))
         if (
             block.valid
             and block.parts
-            and _TZID.fullmatch(_clean(block.first("TZID")))
+            and _is_zone_name(name)
             and block.changes <= MAX_ZONE_CHANGES
             and self._zone_changes <= MAX_ZONE_CHANGES_PER_FEED
         ):
             self._write(parent, block, block.changes // COST_ZONE_CHANGES)
+            self._zones.append((name, tuple(block.observances)))
         else:
             self._dropped_zones += 1
 
@@ -694,7 +772,7 @@ class _Filter:
         )
         if not zone.valid:
             return
-        start = starts[0].text
+        start, rule = starts[0].text, ""
         if block.rules:
             bounded = _bounded_zone_rule(start, block.rules[0])
             if bounded is None:
@@ -708,6 +786,16 @@ class _Filter:
         block.values["DTSTART"] = [_Value(DATE_TIME, start)]
         block.values["RDATE"] = [_Value(DATE_TIME, text) for text in dates]
         self._write(zone, block, COST_OBSERVANCE)
+        zone.observances.append(
+            Observance(
+                block.name,
+                block.first("TZOFFSETFROM"),
+                block.first("TZOFFSETTO"),
+                start,
+                rule,
+                tuple(dates),
+            )
+        )
 
     def _warnings(self) -> list[str]:
         warnings = []

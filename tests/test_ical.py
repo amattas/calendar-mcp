@@ -17,7 +17,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import recurring_ical_events
 import requests
+from fastmcp import FastMCP
 from icalendar import Calendar, Event
+from starlette.testclient import TestClient
 
 from src.services import expansion
 from src.services.feed_fetch import FeedDownloader
@@ -173,19 +175,16 @@ class TestMultiCalendarService:
 
     # ========== CALENDAR FETCHING TESTS ==========
 
-    @patch("icalendar.Calendar.from_ical")
     @patch("requests.Session.send")
-    def test_refresh_single_calendar_success(self, mock_get, mock_from_ical):
+    def test_refresh_single_calendar_success(self, mock_get):
         """Test successful calendar refresh"""
         service = MultiCalendarService([])
         feed = CalendarFeed("https://example.com/test.ics", "Test")
         service.feeds[feed.id] = feed
 
-        mock_get.side_effect = _ok_response
-
-        # Mock calendar parsing
-        mock_calendar = MagicMock()
-        mock_from_ical.return_value = mock_calendar
+        response = _ok_response()
+        response.raw = io.BytesIO(GOOD_FEED)
+        mock_get.return_value = response
 
         result = service._refresh_single_calendar(feed)
 
@@ -1046,6 +1045,51 @@ def test_result_is_bounded(monkeypatch, call, text):
     assert 20_000 < len(json.dumps(result, ensure_ascii=False).encode()) < 52_000
 
 
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        (
+            "get_events_between_dates",
+            {"start_date": "2026-01-01", "end_date": "2026-01-03"},
+        ),
+        ("search_calendar_events", {"query": "big"}),
+        ("get_upcoming_events", {}),
+        ("get_today_events", {}),
+        ("get_calendar_conflicts", {}),
+        ("analyze_calendar_conflicts", {"days_ahead": "7"}),
+    ],
+)
+def test_full_result_fits_into_one_sse_event(tool, arguments):
+    """The MCP client for Python aborts at 1 MiB. A result is sent twice, and once of
+    that as JSON within JSON: with text like this, three times its size."""
+    text = '"\\\\' * 1500
+    mcp = FastMCP("test")
+    service = MultiCalendarService([], mcp=mcp)
+    service.stop()
+    feed = CalendarFeed("https://example.com/test.ics", "Test")
+    starts = [_IN_RANGE, _in_days(1), _in_days(0)] * 30
+    feed.load(
+        _calendar(
+            *(_vevent(f"big{i}{text}", start, "DURATION:PT20H", f"DESCRIPTION:{text}")
+              for i, start in enumerate(starts))
+        ),
+        1_000,
+    )  # fmt: skip
+    service.feeds[feed.id] = feed
+    app = mcp.http_app(stateless_http=True, host_origin_protection=False)
+    with TestClient(app) as client:
+        response = client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": tool, "arguments": arguments}},
+        )  # fmt: skip
+    events = response.content.split(b"\r\n\r\n")
+    assert b"ICAL_MAX_RESULT_CHARS" in response.content
+    assert b'"structuredContent"' in response.content
+    assert 800_000 < max(map(len, events)) < 950_000
+
+
 QUERY_TOOLS = {
     "between": lambda s: s.get_events_between_resource("2026-01-02", "2026-01-04"),
     "week": lambda s: s.get_week_events_resource(),
@@ -1086,6 +1130,49 @@ def test_query_says_what_its_feeds_lack(call, lines, error, expected):
     assert notice["truncated"] is True
     [warning] = notice["warnings"]
     assert expected in warning
+
+
+@pytest.mark.parametrize("call", QUERY_TOOLS.values(), ids=QUERY_TOOLS)
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ATTENDEE:a\\nb",
+        "ORGANIZER:\\n",
+        "RRULE:FREQ=DAILY;UNTIL=20260302T235960",
+        "DTEND:x",
+        None,
+    ],
+)
+def test_broken_event_hides_only_itself(call, line):
+    """Should one get past the filter and the check of the load: read without them."""
+
+    def events(uid, start=None, *lines):
+        """One that recurs every day, and one that the upcoming events include."""
+        rule = "RRULE:FREQ=DAILY"
+        if lines and lines[0].startswith("RRULE"):
+            rule = "STATUS:x"
+        return [
+            _vevent(f"once-{uid}0", start or "DTSTART:20260102T000000Z", rule, *lines),
+            _vevent(f"once-{uid}1", start or _in_days(1), *lines),
+        ]
+
+    broken = events("bad", None, line) if line else events("bad", "DTSTART:x")
+    length = "DURATION:PT20H"
+    service = _service_with()
+    [feed] = service.feeds.values()
+    other = CalendarFeed("https://example.com/b", "Test")
+    service.feeds[other.id] = other
+    feed.calendar = Calendar.from_ical(_calendar(*broken, *events("a", None, length)))
+    other.calendar = Calendar.from_ical(_calendar(*events("b", None, length)))
+
+    result = call(service)
+    text = json.dumps(result)
+    assert "once-a" in text
+    assert "once-b" in text or '"feed": "Test"' in text
+    assert "once-bad" not in text
+    notice = result[-1] if isinstance(result, list) else result
+    assert notice["truncated"] is True
+    assert "invalid event(s) omitted" in notice["warnings"][0]
 
 
 def test_collecting_stops_at_the_result_limit(monkeypatch):

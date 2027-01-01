@@ -26,6 +26,7 @@ from .feed_budget import (
     DEFAULT_MAX_TOTAL_COST,
     MemoryCheck,
 )
+from .feed_check import find_problem
 from .feed_fetch import (
     DEFAULT_FETCH_TIMEOUT_SECONDS,
     DEFAULT_MAX_FEED_BYTES,
@@ -92,6 +93,7 @@ class CalendarFeed:
                 "one feed (ICAL_MAX_FEED_COST)"
             )
         ticket = BUDGET.reserve(cost, max_total_cost, self._reservation)
+        calendar: Calendar | None = None
         try:
             with _PARSE_LOCK:
                 # Forgets the time zones of earlier feeds: icalendar would use the first
@@ -104,7 +106,18 @@ class CalendarFeed:
                         f"used more memory than its cost of {cost} allows; the new "
                         "copy was discarded"
                     )
+                if problem := find_problem(calendar, filtered):
+                    raise FeedFetchError(
+                        f"was not read as it was written, {problem}; the new copy was "
+                        "discarded"
+                    )
         except BaseException:
+            # Free it before its budget. The error keeps this frame, and what it holds.
+            if calendar is not None:
+                discarded = weakref.ref(calendar)
+                calendar = None
+                if discarded() is not None:
+                    gc.collect()
             BUDGET.release(ticket)
             raise
         self._replace(calendar, filtered.warnings, cost, ticket)
@@ -739,7 +752,9 @@ class MultiCalendarService:
                     components = self._starting_between(feed, start_dt, end_dt, guard)
                 texts: dict[int, tuple[Any, str]] = {}
                 for component in components:
-                    event = self._event_to_dict(component, feed, texts)
+                    event = guard.attempt(self._event_to_dict, component, feed, texts)
+                    if event is None:
+                        continue
                     if not guard.admit_event(event):
                         break
                     events.append(event)
@@ -777,15 +792,21 @@ class MultiCalendarService:
         order = {feed.id: position for position, feed in enumerate(feeds)}
         events.sort(key=lambda x: (x["start"] or "", order[x["source_feed_id"]]))
 
+    def _start(self, event: Component) -> datetime:
+        dtstart: Any = event["DTSTART"]
+        start = self._normalize_datetime(dtstart.dt)
+        if start is None:
+            raise ValueError("no start")
+        return start
+
     def _starting_between(
         self, feed: CalendarFeed, start: datetime, end: datetime, guard: ExpansionGuard
     ) -> list[Component]:
         """The events of a feed by their own start, without their recurrences."""
         found: list[Component] = []
         for component in feed.calendar.walk("VEVENT") if feed.calendar else ():
-            event_start = component.get("DTSTART")
-            event_dt = self._normalize_datetime(getattr(event_start, "dt", None))
-            if event_dt and not start <= event_dt <= end:
+            event_dt = guard.attempt(self._start, component)
+            if event_dt is None or not start <= event_dt <= end:
                 continue
             if guard.out_of_time() or not guard.admit():
                 break
@@ -894,10 +915,7 @@ class MultiCalendarService:
                 for component in feed.calendar.walk("VEVENT"):
                     if guard.out_of_time():
                         break
-                    event_start = component.get("DTSTART")
-                    event_dt = self._normalize_datetime(
-                        getattr(event_start, "dt", None)
-                    )
+                    event_dt = guard.attempt(self._start, component)
                     if event_dt and event_dt >= now:
                         future_events.append((event_dt, component, feed))
                 warnings += self._feed_warnings(
@@ -907,9 +925,13 @@ class MultiCalendarService:
             # Sort by start date; only the requested ones are converted
             future_events.sort(key=lambda x: x[0])
             guard = self._guard(self.max_result_chars)
-            events = []
-            for _, component, feed in future_events[:count]:
-                event = self._event_to_dict(component, feed)
+            events: list[dict[str, Any]] = []
+            for _, component, feed in future_events:
+                if len(events) >= count or guard.out_of_time():
+                    break
+                event = guard.attempt(self._event_to_dict, component, feed, None)
+                if event is None:
+                    continue
                 if not guard.admit_event(event):
                     break
                 events.append(event)
@@ -986,7 +1008,11 @@ class MultiCalendarService:
                         for name in ("SUMMARY", "DESCRIPTION", "LOCATION")
                         for var in query_variations
                     ):
-                        event = self._event_to_dict(component, feed)
+                        event = guard.attempt(
+                            self._event_to_dict, component, feed, None
+                        )
+                        if event is None:
+                            continue
                         if not guard.admit() or not guard.admit_event(event):
                             break
                         matching_events.append(event)

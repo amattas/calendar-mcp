@@ -8,6 +8,7 @@ What loads can also be refreshed: besides the loaded calendars there is always r
 a second copy of the largest one. A service refreshes one feed at a time.
 
 ``MemoryCheck`` is the second line: it compares what a parse really took with its cost.
+``feed_check`` is another: it compares what was parsed with what was written.
 """
 
 import gc
@@ -22,10 +23,11 @@ DEFAULT_MAX_TOTAL_COST = 600_000
 # What one unit of cost may take, see feed_filter.WEIGHTS.
 BYTES_PER_UNIT = 500
 # Python objects per unit of cost in a parsed calendar: at most 4 measured.
-_BLOCKS_PER_UNIT = 10
-# Room for what other threads do during the parse, such as encoding responses.
-_SPARE_BLOCKS = 1_000_000
-_SPARE_BYTES = 128 * 2**20
+_BLOCKS_PER_UNIT = 5
+# Room for what other threads do during the parse: no query runs then, but responses are
+# encoded. Eight clients with full results took 150,000 and 8 MiB, queries included.
+_SPARE_BLOCKS = 300_000
+_SPARE_BYTES = 64 * 2**20
 
 
 class CostBudget:
@@ -84,6 +86,9 @@ class MemoryCheck:
 
     Both measures are cheap and cover the whole process, so they have spare room and only
     catch a gross mismatch: a kind of value that is missing or wrong in ``WEIGHTS``.
+    That is known only after the parse, and for one feed at a time: several feeds that
+    each stay within the spare room add up. So this does not bound the memory of the
+    process. Only costs that are right do.
     """
 
     def __init__(self) -> None:
@@ -101,7 +106,7 @@ class MemoryCheck:
         return peak if sys.platform == "darwin" else peak * 1024
 
     def exceeded(self, cost: int) -> bool:
-        if self._peak_bytes() - self._peak > 2 * cost * BYTES_PER_UNIT + _SPARE_BYTES:
+        if self._peak_bytes() - self._peak > cost * BYTES_PER_UNIT + _SPARE_BYTES:
             return True
         allowed = self._blocks + cost * _BLOCKS_PER_UNIT + _SPARE_BLOCKS
         if sys.getallocatedblocks() <= allowed:
