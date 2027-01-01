@@ -26,3 +26,5 @@ Releases before 2.1.2 are described in their GitHub releases. `DECISIONS.md` has
   client for Python aborts at 1 MiB when a call takes more than 15 seconds.
 - python-dateutil has to be older than version 5: the check of custom time zones depends on it.
 - An event that cannot be read is left out with a warning. The query returns all others.
+- The image sets `MALLOC_ARENA_MAX=2`, so memory no longer grows when large calendars change at every
+  refresh (`docs/configuration.md`).

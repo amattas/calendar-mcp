@@ -104,12 +104,13 @@ this repository with 1 GiB and a quarter of a CPU, three ordinary feeds of 401,0
 refresh. That was measured with slightly lower weights than these; the hostile shapes were not repeated
 there.
 
-**These are figures for short runs. Resident memory grows when large calendars change at every
-refresh,** and no ceiling is known. In the same container, three feeds of about 350,000 together, with
-new content at each of 90 refreshes and 40 queries beside each, went from 480 MB after 10 rounds to
-801 MB (peak 843 MB of 1,024), more slowly towards the end. What Python holds did not grow in the same
-test on macOS: the C library keeps memory that is free. Watch the memory of the container if your
-feeds are large, and restart it if it gets close to its limit.
+**The image sets `MALLOC_ARENA_MAX=2`; keep it if you build your own.** Without it, resident memory
+grows when large calendars change at every refresh, because glibc keeps freed memory apart for each
+thread. In the same container, three feeds of about 365,000 together, with new content at each refresh
+and 40 queries beside each, went from 473 MB after 10 rounds to 752 MB after 80 and was still rising.
+With the setting the same run stayed between 274 and 324 MB (peak 340 MB of 1,024) for 80 rounds, at
+the same query times. Longer runs than that were not measured, so watch the memory of the container if
+your feeds are large.
 
 **Credentials.** `https://user:password@host/...` sends Basic credentials to that scheme, host and
 port only. A redirect to any other, including from `http` to `https` on the same host, is followed
