@@ -110,6 +110,19 @@ class CalendarFeed:
         self._replace(calendar, filtered.warnings, cost, ticket)
         return calendar
 
+    def state_warnings(self) -> list[str]:
+        """Why a query of this feed may miss events, whatever it asks for."""
+        if self.calendar is None:
+            return [
+                f"not loaded ({self.error or 'not fetched yet'}), events are missing"
+            ]
+        stale = (
+            [f"the last refresh failed ({self.error}), the events are older"]
+            if self.error
+            else []
+        )
+        return stale + self.load_warnings
+
     def unload(self) -> None:
         self._replace(None, [], 0, None)
 
@@ -703,8 +716,9 @@ class MultiCalendarService:
             feeds_to_query = list(self.feeds.values())
 
         with self._lock:
+            warnings += self._unloaded(feeds_to_query)
             for feed, guard in self._guarded(feeds_to_query):
-                feed_warnings = list(feed.load_warnings)
+                feed_warnings = feed.state_warnings()
                 components: Iterable[Component] = ()
                 try:
                     # This gives individual occurrences instead of just the RRULE
@@ -817,6 +831,15 @@ class MultiCalendarService:
     def _feed_warnings(feed: CalendarFeed, warnings: list[str]) -> list[str]:
         return [f"Feed '{feed.name}': {'; '.join(warnings)}"] if warnings else []
 
+    def _unloaded(self, feeds: list[CalendarFeed]) -> list[str]:
+        """A warning for each feed of a query that has no events to offer."""
+        return [
+            warning
+            for feed in feeds
+            if feed.calendar is None
+            for warning in self._feed_warnings(feed, feed.state_warnings())
+        ]
+
     @staticmethod
     def _truncation(warnings: list[str]) -> dict[str, Any]:
         """The fields that mark a tool result as incomplete; none if it is complete."""
@@ -862,6 +885,7 @@ class MultiCalendarService:
             feeds_to_query = list(self.feeds.values())
 
         with self._lock:
+            warnings += self._unloaded(feeds_to_query)
             for feed in feeds_to_query:
                 if not feed.calendar:
                     continue
@@ -876,7 +900,9 @@ class MultiCalendarService:
                     )
                     if event_dt and event_dt >= now:
                         future_events.append((event_dt, component, feed))
-                warnings += self._feed_warnings(feed, guard.warnings())
+                warnings += self._feed_warnings(
+                    feed, feed.state_warnings() + guard.warnings()
+                )
 
             # Sort by start date; only the requested ones are converted
             future_events.sort(key=lambda x: x[0])
@@ -944,6 +970,7 @@ class MultiCalendarService:
 
         warnings: list[str] = []
         with self._lock:
+            warnings += self._unloaded(feeds_to_query)
             for feed, guard in self._guarded(feeds_to_query):
                 # Also check if query matches feed name (for cross-feed search)
                 feed_name_matches = any(
@@ -963,7 +990,9 @@ class MultiCalendarService:
                         if not guard.admit() or not guard.admit_event(event):
                             break
                         matching_events.append(event)
-                warnings += self._feed_warnings(feed, guard.warnings())
+                warnings += self._feed_warnings(
+                    feed, feed.state_warnings() + guard.warnings()
+                )
 
         self._sort(matching_events, feeds_to_query)
         return {"events": matching_events, "warnings": warnings}

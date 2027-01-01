@@ -1023,6 +1023,48 @@ def test_result_is_bounded(monkeypatch, call, text):
     assert 20_000 < len(json.dumps(result, ensure_ascii=False).encode()) < 52_000
 
 
+QUERY_TOOLS = {
+    "between": lambda s: s.get_events_between_resource("2026-01-02", "2026-01-04"),
+    "week": lambda s: s.get_week_events_resource(),
+    "today": lambda s: s.get_today_events_resource(),
+    "upcoming": lambda s: s.get_upcoming_events_resource(),
+    "search": lambda s: s.search_events_resource("once"),
+    "search-feed": lambda s: s.search_events_resource("once", feed="Test"),
+    "conflicts": lambda s: s.get_conflicts_resource(),
+    "analyze": lambda s: s.analyze_conflicts_for_mcp("7"),
+}
+
+
+@pytest.mark.parametrize("call", QUERY_TOOLS.values(), ids=QUERY_TOOLS)
+@pytest.mark.parametrize(
+    ("lines", "error", "expected"),
+    [
+        (None, None, "'Test': not loaded (not fetched yet), events are missing"),
+        (None, "ICAL_MAX_FEED_COST", "'Test': not loaded (ICAL_MAX_FEED_COST), events"),
+        ([], "HTTP error 500", "last refresh failed (HTTP error 500)"),
+        (["RRULE:FREQ=DAILY;INTERVAL=0"], None, "recurrence of 1 event(s) was omitted"),
+        (["RECURRENCE-ID:x"], None, "1 event(s) were left out"),
+        (
+            ["RECURRENCE-ID;RANGE=THISANDFUTURE:20260102T100000Z"],
+            None,
+            "1 change(s) to an event and all that follow (RANGE)",
+        ),
+    ],
+    ids=["not-loaded", "refused", "stale", "recurrence", "event", "range"],
+)
+def test_query_says_what_its_feeds_lack(call, lines, error, expected):
+    service = _service_with(_vevent("a", _IN_RANGE, *(lines or [])))
+    [feed] = service.feeds.values()
+    if lines is None:
+        feed.unload()
+    feed.error = error
+    result = call(service)
+    notice = result[-1] if isinstance(result, list) else result
+    assert notice["truncated"] is True
+    [warning] = notice["warnings"]
+    assert expected in warning
+
+
 def test_collecting_stops_at_the_result_limit(monkeypatch):
     """No occurrence is built that is not returned, and they share their text."""
     monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", "50000")
