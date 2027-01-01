@@ -8,6 +8,7 @@ import json
 import signal
 import threading
 import time
+import tracemalloc
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +21,7 @@ from icalendar import Calendar, Event
 
 from src.services import expansion
 from src.services.feed_fetch import FeedDownloader
+from src.services.feed_filter import filter_feed
 from src.services.ical import CalendarFeed, MultiCalendarService
 
 
@@ -740,6 +742,7 @@ _DATES = ",".join(f"2026{i // 1000 % 9 + 1:02}{i % 28 + 1:02}T{i % 24:02}0000Z"
                   for i in range(100_000))  # fmt: skip
 _zone_ids = itertools.count()
 _HOSTILE_START = "DTSTART:20260101T000000Z"
+_IN_RANGE = "DTSTART:20260102T100000Z"
 
 
 def _hostile(*lines, start=_HOSTILE_START):
@@ -814,13 +817,20 @@ def _zone(rule, start="19700101T000000"):
         ),
         (_hostile("DURATION:P900000D", "RRULE:FREQ=DAILY"), 0, "omitted"),
         # dateutil raises IndexError; the first occurrence is kept.
-        (_hostile("RRULE:FREQ=MONTHLY;BYDAY=9MO", start="DTSTART:20260102T100000Z"), 1,
-         "omitted"),
+        (_hostile("RRULE:FREQ=MONTHLY;BYDAY=9MO", start=_IN_RANGE), 1, "omitted"),
         (_hostile(*["ATTENDEE:mailto:a@example.com"] * 100_000), 0, "attendee"),
         (_zone("FREQ=SECONDLY"), 0, "time zone"),
         (_zone("FREQ=YEARLY;INTERVAL=0"), 0, "time zone"),
         (_zone("FREQ=YEARLY;BYMONTHDAY=1,2,3,4,5,6,7,8", "00010101T000000"), 0,
          "time zone"),
+        # These took over 100 bytes of memory per repetition.
+        *(
+            (_hostile("LOCATION:a" + newline * 1_000_000 + " b", start=_IN_RANGE), 1,
+             None)
+            for newline in ("\n", "\r\n")
+        ),
+        (_hostile(start="DTSTART" + ";TZID=UTC" * 500_000 + ":20260102T100000"), 0,
+         "invalid"),
     ],
     ids=[
         "minutely", "secondly-since-2000", "2000-rules-since-1970", "interval-0",
@@ -829,7 +839,7 @@ def _zone(rule, start="19700101T000000"):
         "many-rules", "daily-setpos-flood", "weekly-setpos-flood",
         "monthly-setpos-flood", "yearly-setpos-flood", "100-rules-feb-30",
         "huge-duration", "ninth-monday", "attendees", "zone-secondly", "zone-interval-0",
-        "zone-year-1",
+        "zone-year-1", "blank-lines-lf", "blank-lines-crlf", "parameters",
     ],
 )  # fmt: skip
 def test_hostile_feed_is_cheap_and_reported(monkeypatch, components, kept, warning):
@@ -837,13 +847,24 @@ def test_hostile_feed_is_cheap_and_reported(monkeypatch, components, kept, warni
     with _cpu_limit(5):
         service = _service_with(*components, ONCE)
         result = service.get_events_between_resource("2026-01-02", "2026-01-04")
+    body = _calendar(*components, ONCE)
+    tracemalloc.start()
+    try:
+        filter_feed(body, 50_000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 40_000_000
 
     summaries = [event["summary"] for event in result["events"]]
     assert summaries.count("once") == 1  # the other events of the feed survive
     assert summaries.count("hostile") == kept
-    assert result["truncated"] is True
-    assert "'Test'" in result["warnings"][0]
-    assert warning in result["warnings"][0]
+    if warning is None:
+        assert "truncated" not in result
+    else:
+        assert result["truncated"] is True
+        assert "'Test'" in result["warnings"][0]
+        assert warning in result["warnings"][0]
 
 
 @pytest.mark.parametrize("limit", ["occurrences", "cpu-time"])

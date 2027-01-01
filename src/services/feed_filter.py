@@ -22,6 +22,9 @@ from .feed_fetch import FeedFetchError
 DEFAULT_MAX_FEED_EVENTS = 50_000
 # Google's limit for a description. Also applies to every other text.
 MAX_TEXT_LENGTH = 8_192
+# Characters read of one content line, each fold counted as one. More than any accepted
+# property needs (2,000 dates of an RDATE), so what is cut off would be refused anyway.
+MAX_LINE_LENGTH = 100_000
 TRUNCATION_MARKER = "... [truncated]"
 # Attendees plus categories, and RDATEs plus EXDATEs: per event and per feed.
 MAX_ENTRIES_PER_EVENT = 500
@@ -67,21 +70,26 @@ _PROPERTIES = {
     "DAYLIGHT": _OBSERVANCE_PROPERTIES,
 }
 
-# A content line of interest with its folded continuation lines. Everything else is
-# passed over inside the regex engine, which keeps 10 MiB of junk cheap.
+# Every unbounded repetition below is possessive and, over a whole feed, repeats a single
+# character class: the regex engine then keeps no state per repetition. A repeated group
+# that can backtrack costs it over 100 bytes per repetition.
+#
+# The first physical line of a content line of interest. Everything else is passed over
+# inside the regex engine, which keeps 10 MiB of junk cheap.
 _LINE = re.compile(
     "^(BEGIN|END|"
     + "|".join(sorted(set().union(*_PROPERTIES.values()), key=len, reverse=True))
-    + r")(?=[;:])([^\n]*+(?:\n(?:\r?\n)*+[ \t][^\n]*+)*+)",
+    + r")(?=[;:])([^\n]*+)",
     re.MULTILINE | re.IGNORECASE,
 )
-_FOLD = re.compile(r"\r?\n(?:\r?\n)*[ \t]")
+# A folded continuation line; blank lines before it are ignored.
+_CONTINUATION = re.compile(r"\n[\r\n]*+[ \t]([^\n]*+)")
 # Parameters, and the value: after the first colon outside quotes.
 _PARAMETERS = re.compile(r'((?:;[^:"]*+(?:"[^"]*+"[^:"]*+)*+)?):(.*)', re.DOTALL)
 _DATE_PARAMETER = re.compile(
     r';(TZID|VALUE|RANGE)=(?:"([^"]{1,255})"|([^;:,"]{1,255}))', re.IGNORECASE
 )
-_CATEGORY = re.compile(r"(?:[^\\,]|\\.)+", re.DOTALL)
+_CATEGORY = re.compile(r"(?:[^\\,]++|\\.)++", re.DOTALL)
 
 _SUB_DAILY = {"HOURLY", "MINUTELY", "SECONDLY"}
 # BYSETPOS values per frequency. Each one costs a pass over the days of the period.
@@ -101,7 +109,7 @@ _MAX_WEEKDAYS = 77  # each of 7 days: every one, or the 1st to 5th and last to 5
 _WEEKDAY = re.compile(r"([+-]?[1-9][0-9]?)?(MO|TU|WE|TH|FR|SA|SU)")
 _NUMBER = re.compile(r"[+-]?[0-9]{1,3}")
 _SINGLE_PARTS = {
-    "INTERVAL": re.compile(r"0*[1-9][0-9]{0,5}"),
+    "INTERVAL": re.compile(r"0*+[1-9][0-9]{0,5}"),
     "COUNT": re.compile(r"-?[0-9]{1,9}"),  # the library ignores a negative one
     "UNTIL": re.compile(r"[0-9]{8}(T[0-9]{6}Z?)?"),
     "WKST": re.compile(r"MO|TU|WE|TH|FR|SA|SU"),
@@ -320,11 +328,12 @@ class _Filter:
         if name not in _DATE_PROPERTIES:
             parameters = ""
         elif parameters:
-            # Always quoted, which means the same and leaves no way out.
-            parameters = "".join(
-                f';{key.upper()}="{quoted or plain}"'
-                for key, quoted, plain in _DATE_PARAMETER.findall(parameters)
-            )
+            # Each name once. Always quoted, which means the same and leaves no way out.
+            kept = {
+                match[1].upper(): match[2] or match[3]
+                for match in _DATE_PARAMETER.finditer(parameters)
+            }
+            parameters = "".join(f';{key}="{text}"' for key, text in kept.items())
         if name in ("ATTENDEE", "CATEGORIES"):
             self._entry(block, name, value)
         elif name in ("RRULE", "RDATE", "EXDATE"):
@@ -456,10 +465,20 @@ class _Filter:
 def _content_lines(text: str) -> Iterator[tuple[str, str]]:
     """Name and the rest (parameters, ":" and value) of each line of interest."""
     for match in _LINE.finditer(text):
-        rest = match[2]
-        if "\n" in rest:
-            rest = _FOLD.sub("", rest)
-        yield match[1].upper(), rest.removesuffix("\r")
+        yield match[1].upper(), _unfolded(text, match)
+
+
+def _unfolded(text: str, line: re.Match[str]) -> str:
+    """The rest of a content line and its continuation lines, up to MAX_LINE_LENGTH."""
+    pieces = []
+    room = MAX_LINE_LENGTH
+    part: re.Match[str] | None = line
+    while part is not None and room > 0:
+        start, end = part.span(part.re.groups)
+        pieces.append(text[start : min(end, start + room)].removesuffix("\r"))
+        room -= end - start + 1
+        part = _CONTINUATION.match(text, end)
+    return "".join(pieces)
 
 
 def _clip(value: str) -> str:
