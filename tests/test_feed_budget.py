@@ -299,7 +299,7 @@ async def _use(mcp, service, load_all):
             assert not result.is_error
             # As the HTTP transport encodes it. Text in it is JSON within JSON.
             size = len(result.model_dump_json().encode())
-            assert size < 4 * service.max_result_chars
+            assert size < 4_000_000
 
         for day in (1, 2):
             load_all()

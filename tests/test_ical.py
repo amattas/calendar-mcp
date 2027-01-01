@@ -1023,16 +1023,22 @@ def test_collecting_stops_at_the_result_limit(monkeypatch):
 
 def test_large_feed_does_not_crowd_out_the_others(monkeypatch):
     monkeypatch.setenv("ICAL_MAX_RESULT_CHARS", "50000")
-    service = _service_with(
-        _vevent("m", _HOSTILE_START, "RRULE:FREQ=MINUTELY", "LOCATION:" + "x" * 5000)
+    large, smaller = (
+        _vevent(name, _HOSTILE_START, "RRULE:FREQ=MINUTELY", "LOCATION:" + "x" * size)
+        for name, size in (("large", 5000), ("smaller", 4000))
     )
-    other = CalendarFeed("https://example.com/other.ics", "Other")
-    other.load(_calendar(ONCE), 10)
-    service.feeds[other.id] = other
+    service = _service_with(large)
+    for name, event in (("b", ONCE), ("c", smaller)):
+        feed = CalendarFeed(f"https://example.com/{name}.ics", name)
+        feed.load(_calendar(event), 10)
+        service.feeds[feed.id] = feed
     result = service.get_events_between_resource("2026-01-02", "2026-01-04")
-    assert [e["summary"] for e in result["events"]].count("once") == 1
-    # What the small feed leaves of its share goes to the large one.
-    assert len(json.dumps(result)) > 40_000
+    names = [event["summary"] for event in result["events"]]
+    assert names.count("once") == 1
+    # What the small feed leaves of its share goes to the large ones, and no more.
+    assert 40_000 < len(json.dumps(result)) < 52_000
+    # Events that start together are in the order of the feeds.
+    assert names[:4] == ["large", "smaller"] * 2
 
 
 def test_reversed_range_is_empty_and_not_flagged():
