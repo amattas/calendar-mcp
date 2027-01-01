@@ -153,3 +153,26 @@ implementation.
    holds at most 10,000,000 characters of event text (`ICAL_MAX_RESULT_CHARS`), shared out so that
    one feed cannot crowd out the others. What is cut is reported with `truncated` and `warnings`,
    never dropped silently.
+
+## 2027-01-01: Cost budget for feed memory (2.1.2)
+
+Bytes and event counts do not bound memory: a feed within both took up to 1.7 GB. Owner decision: cap
+properties and rule values per feed and in total, and reject feeds over the cap.
+
+1. **Defaults:** 250,000 units per feed (`ICAL_MAX_FEED_COST`) and 600,000 for the process
+   (`ICAL_MAX_TOTAL_COST`), for a container of 1 GiB. The byte and event caps stay.
+2. **The filter counts the cost in its one pass, from what it emits,** so a feed is refused before it
+   is parsed. A refused feed keeps its last good calendar and its error names the limit and the
+   excess. Weights are measured and rounded up so that 1 unit is at most 0.5 KB in the worst feed of
+   each kind: under-counting is the failure that matters. `tests/test_feed_budget.py` checks this, so
+   rerun it with `TEST_MEMORY=1` when icalendar is upgraded.
+3. **The total counts calendar objects, not feeds.** The cost is reserved before the parse and given
+   back when the object is freed, so the old copy during a refresh and a copy held by a query count
+   too. The price: a refresh needs free budget for a second copy of the feed.
+4. **A replaced service is closed**, not only stopped: its calendars are freed before the next service
+   loads, and a refresh still in progress loads nothing.
+5. **Each parse starts with an empty time zone cache.** icalendar keeps custom time zones by name for
+   the whole process, so one feed's definition was used for another feed's events, and a feed with new
+   names at every refresh added memory without limit.
+6. **The in-memory cache holds at most 10 million characters**, oldest entries out first.
+7. **Not covered by the budget:** the response to a query, bounded by `ICAL_MAX_RESULT_CHARS` only.

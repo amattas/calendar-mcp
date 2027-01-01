@@ -32,6 +32,8 @@ positive integer; anything else is ignored with a warning and the default applie
 |----------------------------------|------------|----------------------------------------------------------|
 | `ICAL_MAX_FEED_BYTES`            | `10485760` | Size of one feed after decompression (10 MiB)            |
 | `ICAL_MAX_FEED_EVENTS`           | `50000`    | Events in one feed                                       |
+| `ICAL_MAX_FEED_COST`             | `250000`   | Cost of one feed, see Memory below                       |
+| `ICAL_MAX_TOTAL_COST`            | `600000`   | Cost of all loaded calendars together, see Memory below  |
 | `ICAL_FETCH_TIMEOUT_SECONDS`     | `90`       | Total time to download one feed, redirects included      |
 | `ICAL_MAX_QUERY_DAYS`            | `366`      | Date range of one query                                  |
 | `ICAL_MAX_OCCURRENCES_PER_EVENT` | `2000`     | Occurrences returned for each recurring event, per query |
@@ -39,15 +41,44 @@ positive integer; anything else is ignored with a warning and the default applie
 | `ICAL_MAX_RESULT_CHARS`          | `10000000` | Characters of event text in one result                   |
 
 **Feed downloads.** At most 5 redirects are followed. A feed that is too large, holds too many
-events, is too slow or redirects too often is reported as an error and keeps its last good data;
+events, costs too much memory, is too slow or redirects too often is reported as an error and keeps its last good data;
 after a restart it has none until a refresh succeeds.
 
-**Memory.** These limits do not yet bound the memory of a dense feed, one with many properties or
-long recurrence rules per event. Measured for the whole process, with single feeds within every
-limit: 630 to 1,740 MB after loading 19,000 to 45,000 such events, and up to 3,350 MB at the peak of
-a refresh, when the old and the new calendar exist side by side. Give the container memory for every
-configured feed, and lower `ICAL_MAX_FEED_BYTES` and `ICAL_MAX_FEED_EVENTS` for feeds you do not
-trust.
+**Memory.** What a feed takes in memory depends on what it holds, not on its size, so each feed has a
+cost: 1 unit is at most 0.5 KB while the feed loads. The cost is counted before the feed is parsed:
+
+| Item                                                              | Cost                      |
+|-------------------------------------------------------------------|---------------------------|
+| Event                                                             | 2                         |
+| Property, each `ATTENDEE` too                                     | 1                         |
+| Date property, in addition                                        | 1, and 1 per parameter    |
+| Part of a recurrence rule                                         | 2                         |
+| Each further value of a part, such as `TU` in `BYDAY=MO,TU`       | 2                         |
+| Value of `RDATE`, `EXDATE` or `CATEGORIES`                        | 1, a period 2             |
+| Custom time zone                                                  | 30 per `STANDARD` or `DAYLIGHT`, and 1 per 10 changes of offset |
+| Text                                                              | 1 per 100 bytes in memory |
+
+Text takes 1 byte per character, but 2 or 4 in all of the feed once it holds one character outside
+Latin-1 or one emoji. As an example, an event with 12 properties, two attendees and a description of
+200 characters costs about 24, or 41 in a feed with emoji. The defaults then admit 10,500 such events
+in one feed and 25,000 in total (6,100 and 14,700 with emoji).
+
+`ICAL_MAX_TOTAL_COST` covers every calendar in the process. During a refresh that is the old and the
+new calendar of a feed, so a refresh needs as much free budget as the feed costs: keep the sum of all
+feeds plus the largest one under the limit. Otherwise feeds load at the start but are refused at each
+refresh, and keep their old data with an error. Two feeds of 200,000 use the default total in full.
+
+`get_calendar_feeds` returns the `cost` and `error` of each feed, the total and both limits. The log
+has one line per load with the feed ID, its cost and the total. The error of a refused feed says
+which limit it exceeds and by how much. To admit it, raise that limit and the container's memory: at
+most 0.5 MB per 1,000 units.
+
+Measured on macOS at the default limits, with feeds of many shapes that use the whole budget: loads
+and refreshes peak at 530 MB resident, with refused hostile feeds included. Queries add several times
+the size of their result while the response is encoded. Memory in use then peaked at 580 MB in the
+worst mix of feeds and queries. Resident memory went higher, up to 1,370 MB in a series of queries
+with results of 10 million emoji, because macOS counts freed blocks until it needs them. Linux was not
+measured. If memory is tight, lower `ICAL_MAX_RESULT_CHARS` first.
 
 **Credentials.** `https://user:password@host/...` sends Basic credentials to that scheme, host and
 port only. A redirect to any other, including from `http` to `https` on the same host, is followed

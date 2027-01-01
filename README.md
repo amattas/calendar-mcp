@@ -54,6 +54,8 @@ python scripts/verify_auth.py --domain localhost:8080 --no-https
 **Limits (Optional):** positive integers; what a feed or a query may cost, see [Limits](docs/configuration.md#limits)
 - `ICAL_MAX_FEED_BYTES` - Largest feed accepted, decompressed (default: `10485760`, 10 MiB)
 - `ICAL_MAX_FEED_EVENTS` - Most events accepted in one feed (default: `50000`)
+- `ICAL_MAX_FEED_COST` - Largest memory cost accepted for one feed (default: `250000`; how to read a cost: [docs/configuration.md](docs/configuration.md))
+- `ICAL_MAX_TOTAL_COST` - Largest memory cost of all loaded calendars, both copies of a feed during its refresh included (default: `600000`)
 - `ICAL_FETCH_TIMEOUT_SECONDS` - Total time for one feed download (default: `90`)
 - `ICAL_MAX_QUERY_DAYS` - Longest date range of one query (default: `366`)
 - `ICAL_MAX_OCCURRENCES_PER_EVENT` - Occurrences returned per recurring event and query (default: `2000`)
