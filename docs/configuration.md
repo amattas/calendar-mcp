@@ -40,10 +40,14 @@ positive integer; anything else is ignored with a warning and the default applie
 
 **Feed downloads.** At most 5 redirects are followed. A feed that is too large, holds too many
 events, is too slow or redirects too often is reported as an error and keeps its last good data;
-after a restart it has none until a refresh succeeds. A loaded feed needs several times its size in
-memory (about 250 MB for 50,000 events in 10 MiB, and for a moment twice that while it is
-refreshed), so raise `ICAL_MAX_FEED_BYTES` and `ICAL_MAX_FEED_EVENTS` together with the container's
-memory limit, and count every feed.
+after a restart it has none until a refresh succeeds.
+
+**Memory.** These limits do not yet bound the memory of a dense feed, one with many properties or
+long recurrence rules per event. Measured for the whole process, with single feeds within every
+limit: 630 to 1,740 MB after loading 19,000 to 45,000 such events, and up to 3,350 MB at the peak of
+a refresh, when the old and the new calendar exist side by side. Give the container memory for every
+configured feed, and lower `ICAL_MAX_FEED_BYTES` and `ICAL_MAX_FEED_EVENTS` for feeds you do not
+trust.
 
 **Credentials.** `https://user:password@host/...` sends Basic credentials to that scheme, host and
 port only. A redirect to any other, including from `http` to `https` on the same host, is followed
@@ -52,7 +56,8 @@ backslash, control characters or a scheme other than `http` and `https` is an er
 
 **Feed content.** Only the events, time zones and properties that the tools use are read from a
 feed. Long texts are cut at 8,192 characters and end with `... [truncated]`; search does not see the
-rest. At most 500 attendees and categories per event are kept.
+rest. At most 500 attendees and categories per event are kept. No more than 100,000 characters of any
+one property are read.
 
 **Recurrence rules.** A rule is accepted when its cost is bounded whatever its values:
 
