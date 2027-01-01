@@ -837,7 +837,7 @@ def test_zones_of_one_name_belong_to_their_own_feed():
             0,
             "omitted",
         ),
-        (_hostile("DURATION:P900000D", "RRULE:FREQ=DAILY"), 0, "omitted"),
+        (_hostile("DURATION:P900000D", "RRULE:FREQ=DAILY"), 2, "invalid value"),
         # dateutil raises IndexError; the first occurrence is kept.
         (_hostile("RRULE:FREQ=MONTHLY;BYDAY=9MO", start=_IN_RANGE), 1, "omitted"),
         (_hostile(*["ATTENDEE:mailto:a@example.com"] * 100_000), 0, "attendee"),

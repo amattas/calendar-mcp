@@ -19,6 +19,8 @@ from .feed_fetch import FeedFetchError
 
 DEFAULT_MAX_FEED_COST = 250_000
 DEFAULT_MAX_TOTAL_COST = 600_000
+# What one unit of cost may take, see feed_filter.WEIGHTS.
+BYTES_PER_UNIT = 500
 
 
 class CostBudget:

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import tracemalloc
+from collections import Counter
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +18,7 @@ from icalendar import Calendar
 
 from src import server
 from src.services import feed_filter, ical
-from src.services.feed_budget import CostBudget
+from src.services.feed_budget import BYTES_PER_UNIT, CostBudget
 from src.services.feed_fetch import FeedFetchError
 from src.services.ical import CalendarFeed, MultiCalendarService
 
@@ -43,11 +44,20 @@ def _cost(*components):
         ([f"RRULE:FREQ=YEARLY;BYYEARDAY={DAYS}"], 203),
         (["RRULE:FREQ=DAILY"] * 2, 6),
         (["EXDATE:20260103T100000Z,20260104T100000Z"], 4),
-        (["RDATE;VALUE=PERIOD:20260103T100000Z/PT1H"], 5),
+        (["EXDATE;VALUE=DATE:20260103,20260104"], 6),
+        (["RDATE;VALUE=PERIOD:20260103T100000Z/PT1H"], 4),
         (["ATTENDEE:mailto:a@example.com"] * 3, 3),
         (["CATEGORIES:a,b", "CATEGORIES:c"], 4),
         ([], 0),
-        (["X-OTHER:a", "RRULE:FREQ=DAILY;INTERVAL=0"], 0),  # not kept
+        # Not kept.
+        (
+            [
+                "X-OTHER:a",
+                "RRULE:FREQ=DAILY;INTERVAL=0",
+                "DTEND;VALUE=RECUR:FREQ=DAILY",
+            ],
+            0,
+        ),
     ],
 )
 def test_cost_of_an_events_lines(monkeypatch, lines, cost):
@@ -56,6 +66,68 @@ def test_cost_of_an_events_lines(monkeypatch, lines, cost):
     event = feed_filter.COST_EVENT + 4  # UID, SUMMARY and DTSTART, which is a date
     assert _cost(bare, bare) - _cost(bare) == event
     assert _cost(_vevent("a", START, *lines)) - _cost(bare) == cost
+
+
+# An input line, and what the calendar library gets to see of it.
+@pytest.mark.parametrize(
+    ("line", "written"),
+    [
+        ("DTEND;X=y;VALUE=date-time:20260102T110000", "DTEND:20260102T110000"),
+        ("DTEND;VALUE=DATE-TIME:20260102", "DTEND;VALUE=DATE:20260102"),
+        ("DTEND;VALUE=DATE:20260102T110000", "DTEND;VALUE=DATE:20260102"),
+        (
+            "DTEND;TZID=Eastern Time (US, Canada):20260102T110060",
+            'DTEND;TZID="Eastern Time (US, Canada)":20260102T110059',
+        ),
+        ("DTEND;VALUE=RECUR:FREQ=DAILY", None),
+        ("DTEND:20260230", None),
+        ("DTEND:20260102T250000", None),
+        ("DTEND:00010101T000000", None),  # overflows when it is converted to UTC
+        ("DTEND;TZID=a^b:20260102T110000", None),
+        (
+            "RDATE:20260103T100000Z,x,20260104T100000Z/PT1H,",
+            "RDATE:20260103T100000Z|RDATE;VALUE=PERIOD:20260104T100000Z/P0DT1H0M0S",
+        ),
+        ("RDATE:20260104T100000Z/20260104T090000Z", None),
+        ("EXDATE:20260104T100000Z/PT1H", None),
+        ("DURATION:+PT90M", "DURATION:P0DT1H30M0S"),
+        ("DURATION:-P2W", "DURATION:-P14DT0H0M0S"),
+        ("DURATION:P", None),
+        ("DURATION:P900000D", None),
+        ("SEQUENCE:007", "SEQUENCE:7"),
+        ("SEQUENCE:1e9", None),
+        ("LOCATION;LANGUAGE=en:a\\, b\\N\x07\\x;c", "LOCATION:a\\, b\\n\\\\x\\;c"),
+        ("ATTENDEE;CN=a:mailto:a@b.c", "ATTENDEE:mailto:a@b.c"),
+        ("CATEGORIES;VALUE=RECUR:a\\,b,,c", "CATEGORIES:a\\,b,c"),
+        ("RRULE;X=y:byday=+1MO;FREQ=MONTHLY;COUNT=05",
+         "RRULE:BYDAY=+1MO;FREQ=MONTHLY;COUNT=5"),
+    ],
+)  # fmt: skip
+def test_values_are_written_again_or_dropped(line, written):
+    filtered = feed_filter.filter_feed(_calendar(_vevent("a", START, line)), 10)
+    bare = feed_filter.filter_feed(_calendar(_vevent("a", START)), 10)
+    added = Counter(filtered.text.split("\r\n")) - Counter(bare.text.split("\r\n"))
+    assert list(added) == (written.split("|") if written else [])
+    [event] = Calendar.from_ical(filtered.text).walk("VEVENT")
+    assert not event.errors
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["X-NO:start"],
+        ["DTSTART:x"],
+        ["DTSTART;VALUE=RECUR:FREQ=DAILY"],
+        [START, "RECURRENCE-ID:x"],
+        [START, "RECURRENCE-ID:"],
+        [START, 'RECURRENCE-ID;TZID="a:20260102T100000'],
+    ],
+)
+def test_event_without_usable_times_is_left_out(lines):
+    """It would show at a wrong time; without its RECURRENCE-ID, as another event."""
+    filtered = feed_filter.filter_feed(_calendar(_vevent("a", *lines)), 10)
+    assert "VEVENT" not in filtered.text
+    assert "1 event(s) were left out" in filtered.warnings[0]
 
 
 @pytest.mark.parametrize(
@@ -89,7 +161,7 @@ SHAPES = {
     )),
     "zoned-dates": (400, lambda n: _events(
         n, "DTEND;TZID=America/New_York;VALUE=DATE-TIME:20260102T235900",
-        "RECURRENCE-ID;TZID=America/New_York;RANGE=THISANDFUTURE:20260102T000000",
+        "RECURRENCE-ID;TZID=America/New_York:20260102T000000",
         start="DTSTART;TZID=America/New_York:20260102T100000",
     )),
     "rdate-lines": (5, lambda n: _events(
@@ -105,6 +177,27 @@ SHAPES = {
     "zones": (20, lambda n: [
         line for _ in range(min(n, 45)) for line in _zone("FREQ=YEARLY;BYMONTH=3")
     ]),
+    "zone-dates": (4, lambda n: [
+        component.replace("RRULE:FREQ=YEARLY", "RDATE:" + ",".join(
+            f"{1970 + i // 300}{i // 25 % 12 + 1:02}{i % 25 + 1:02}T000000"
+            for i in range(900)
+        ))
+        for _ in range(min(n, 10)) for component in _zone("FREQ=YEARLY")
+    ]),
+    # Parameters that make the library build an object for each item of a value.
+    **{
+        f"value-{kind.lower()}": (40, lambda n, kind=kind, value=value: _events(
+            n, f"DTEND;VALUE={kind}:{value}", f"EXDATE;VALUE={kind}:{value}"
+        ))
+        for kind, value in (
+            ("RECUR", "FREQ=DAILY;BYMONTHDAY=" + ",".join("1" * 3_900)),
+            ("CATEGORIES", ",".join("a" * 3_900)),
+        )
+    },
+    "malformed": (400, lambda n: _events(
+        n, "DTEND:x", "SEQUENCE:x", "DURATION:x", "RDATE:x", "EXDATE:x",
+        "RDATE;VALUE=PERIOD:20260105T000000/x", "RRULE:x",
+    )),
 }  # fmt: skip
 
 
@@ -121,7 +214,110 @@ def test_cost_covers_the_memory_of_a_load(shape):
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    assert peak <= feed.cost * 500
+    assert peak <= feed.cost * BYTES_PER_UNIT
+
+
+_VALUES = {
+    feed_filter.TEXT: ["a"],
+    feed_filter.ADDRESS: ["a"],
+    feed_filter.INTEGER: ["1"],
+    feed_filter.DURATION: ["PT1H"],
+    feed_filter.DATE: ["20260102"],
+    feed_filter.DATE_TIME: ["20260102T100000", "20260102T100000Z"],
+    feed_filter.PERIOD: ["20260102T100000/PT1H", "20260102T100000/20260102T110000"],
+    feed_filter.OFFSET: ["+0100"],
+    feed_filter.RULE: [
+        "FREQ=YEARLY;COUNT=2",
+        "FREQ=YEARLY;COUNT=9;INTERVAL=2;WKST=MO;BYMONTH=1;BYDAY=1MO;BYHOUR=1;BYMINUTE=2",
+        "FREQ=YEARLY;COUNT=2;BYMONTHDAY=" + ",".join(map(str, range(1, 32))),
+    ],
+}
+_REQUIRED = {
+    "VCALENDAR": {},
+    "VEVENT": {"DTSTART": START},
+    "VTIMEZONE": {},
+    "STANDARD": {
+        "DTSTART": "DTSTART:20200101T000000",
+        "TZOFFSETFROM": "TZOFFSETFROM:+0100",
+        "TZOFFSETTO": "TZOFFSETTO:+0100",
+    },
+}
+_REQUIRED["DAYLIGHT"] = _REQUIRED["STANDARD"]
+
+
+def _lines_to_measure():
+    """Every kind of line that can be written, alone and with many items."""
+    for (component, name, kind), weight in feed_filter.WEIGHTS.items():
+        for value in _VALUES[kind]:
+            if component in ("STANDARD", "DAYLIGHT") and value.endswith(("Z", "31")):
+                continue  # local times and short rules only
+            line = f"{name}:{value}"
+            yield pytest.param(
+                component, name, kind, [line], id=f"{component}-{line}"[:60]
+            )
+            if kind in (feed_filter.DATE_TIME, feed_filter.PERIOD) and (
+                component == "VEVENT"
+            ):
+                zoned = f"{name};TZID=Europe/Berlin:{value}"
+                yield pytest.param(component, name, kind, [zoned], id=zoned[:60])
+            if weight.item and kind != feed_filter.RULE:
+                many = f"{name}:" + ",".join([value] * 300)
+                yield pytest.param(
+                    component, name, kind, [many], id=f"{name}-{kind}-many"
+                )
+
+
+def _sample(component, lines, count):
+    given = {line.partition(":")[0].partition(";")[0] for line in lines}
+    text = "\r\n".join(
+        lines + [v for k, v in _REQUIRED[component].items() if k not in given]
+    )
+    if component == "VCALENDAR":
+        return _calendar(text) if text else _calendar()
+    if component == "VEVENT":
+        return _calendar(*[f"BEGIN:VEVENT\r\n{text}\r\nEND:VEVENT"] * count)
+    if component == "VTIMEZONE":
+        component = "STANDARD"
+        text = "\r\n".join(_REQUIRED[component].values())
+    return _calendar(
+        *(
+            f"BEGIN:VTIMEZONE\r\nTZID:{i}\r\nBEGIN:{component}\r\n{text}\r\n"
+            f"END:{component}\r\nEND:VTIMEZONE"
+            for i in range(count)
+        )
+    )
+
+
+def _load_peak(body):
+    """Peak of the memory of a load, and the cost of the feed."""
+    feed = CalendarFeed("https://example.com/x")
+    tracemalloc.start()
+    try:
+        feed.load(body, 50_000)
+        return tracemalloc.get_traced_memory()[1], feed.cost
+    finally:
+        tracemalloc.stop()
+        feed.unload()
+
+
+@pytest.mark.parametrize(("component", "name", "kind", "lines"), [*_lines_to_measure()])
+def test_weight_covers_the_memory_of_its_line(component, name, kind, lines):
+    """For every entry of WEIGHTS; a line that has none cannot be written."""
+    count = 20 if "," in lines[0] else 100
+    text = feed_filter.filter_feed(_sample(component, lines, 1), 10).text
+    parameter = f";VALUE={kind}" if kind in ("DATE", "PERIOD") else ""
+    assert f"\r\n{name}{parameter}" in text
+    _load_peak(_sample(component, lines, 1))  # warm-up
+    peak, cost = _load_peak(_sample(component, lines, count))
+    if name not in _REQUIRED[component] and component not in ("VCALENDAR", "VTIMEZONE"):
+        base_peak, base_cost = _load_peak(_sample(component, [], count))
+        peak, cost = peak - base_peak, cost - base_cost
+        if name == "TZNAME":
+            return  # always written, so it is part of the base
+    allowed = cost * BYTES_PER_UNIT
+    if component == "VCALENDAR":
+        allowed += 2_000  # one per feed
+    assert peak <= allowed
 
 
 @pytest.fixture
@@ -274,11 +470,11 @@ def test_cost_is_reported(monkeypatch, caplog, budget):
 
 
 # Shapes of a feed set that fills the budget: (shape, cost) per feed. The last feed of
-# each is refused, before it is parsed. Time zones alone cannot fill it.
+# each is refused, before it is parsed. Time zones and refused values cannot fill it.
 FULL = {
     shape: [(shape, 45_000)] * 12 + [(shape, 240_000)]
     for shape in SHAPES
-    if shape != "zones"
+    if not shape.startswith(("zone-", "zones", "value-"))
 } | {
     "mixed": [
         *[("properties", 95_000), ("one-emoji", 95_000), ("zoned-dates", 95_000)],
