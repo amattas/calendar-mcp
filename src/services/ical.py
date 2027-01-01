@@ -65,6 +65,7 @@ class CalendarFeed:
         self.calendar: Calendar | None = None
         self.load_warnings: list[str] = []  # what the load filter left out
         self.cost = 0  # of the calendar, see feed_filter
+        self._reservation: int | None = None  # of the calendar, see feed_budget
         self.last_fetch: datetime | None = None
         self.error: str | None = None
 
@@ -83,7 +84,7 @@ class CalendarFeed:
                 f"cost {cost} is {cost - max_cost} over the limit of {max_cost} for "
                 "one feed (ICAL_MAX_FEED_COST)"
             )
-        ticket = BUDGET.reserve(cost, max_total_cost)
+        ticket = BUDGET.reserve(cost, max_total_cost, self._reservation)
         try:
             with _PARSE_LOCK:
                 # Forgets the time zones of earlier feeds: icalendar would use the first
@@ -95,11 +96,12 @@ class CalendarFeed:
             raise
         BUDGET.release_with(ticket, calendar)
         self.calendar, self.load_warnings = calendar, filtered.warnings
-        self.cost = cost
+        self.cost, self._reservation = cost, ticket
         return calendar
 
     def unload(self) -> None:
-        self.calendar, self.load_warnings, self.cost = None, [], 0
+        self.calendar, self.load_warnings = None, []
+        self.cost, self._reservation = 0, None
 
     def _generated_name(self) -> str:
         """A default name: the URL's host and the feed ID.
@@ -307,6 +309,7 @@ class MultiCalendarService:
 
     def _refresh_single_calendar(self, feed: CalendarFeed) -> dict[str, Any]:
         """Refresh a single calendar"""
+        # One refresh at a time, whoever starts it: the budget has room for one.
         with self._lock:
             try:
                 # Scheme and host only: feed URLs carry secret tokens.

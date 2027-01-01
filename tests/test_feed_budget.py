@@ -1,5 +1,6 @@
 """The cost budget: what items cost, and the limits per feed and for the process."""
 
+import asyncio
 import json
 import logging
 import os
@@ -8,10 +9,10 @@ import subprocess
 import sys
 import threading
 import tracemalloc
-from contextlib import suppress
 from unittest.mock import patch
 
 import pytest
+from fastmcp import Client, FastMCP
 from icalendar import Calendar
 
 from src import server
@@ -141,7 +142,7 @@ def _load(feed, max_total, max_feed=1_000):
 
 def test_feed_over_its_limit_is_refused(budget):
     feed = CalendarFeed("https://example.com/x")
-    previous = _load(feed, COST, max_feed=COST)
+    previous = _load(feed, 1_000, max_feed=COST)
     with pytest.raises(
         FeedFetchError, match=rf"cost {COST} is 1 over .* {COST - 1} .*FEED_COST"
     ):
@@ -149,21 +150,43 @@ def test_feed_over_its_limit_is_refused(budget):
     assert feed.calendar is previous
 
 
-def test_total_counts_every_calendar_that_exists(budget):
-    """Two feeds fit, and with them no third calendar, not even to refresh one."""
-    first, second = (CalendarFeed(f"https://example.com/{i}") for i in "ab")
-    previous = _load(first, 2 * COST)
-    _load(second, 2 * COST)
-    with pytest.raises(
-        FeedFetchError, match=rf"total .* to {3 * COST}, {COST} over .*TOTAL_COST"
-    ):
-        _load(first, 2 * COST)
-    assert first.calendar is previous
-    assert budget.held == 2 * COST
+@pytest.mark.parametrize(
+    ("loaded", "replaces", "cost", "excess"),
+    [
+        ([], None, 300, 0),
+        ([], None, 301, 2),  # could not be refreshed
+        ([200], None, 200, 0),
+        ([250], None, 250, 150),
+        ([250], None, 99, 0),
+        ([250, 99], None, 2, 1),  # the largest sets the room, not the new one
+        ([100] * 4, None, 100, 0),
+        ([100] * 5, None, 100, 100),
+        ([200, 200], 0, 200, 0),
+        ([200, 200], 0, 201, 1),
+        ([50, 50, 200], 0, 250, 150),  # fits now, but no refresh would after it
+        ([50, 50, 200], 0, 150, 0),
+    ],
+)
+def test_admission_leaves_room_for_a_refresh(loaded, replaces, cost, excess):
+    budget, limit = CostBudget(), 600
+    tickets = [budget.reserve(each, 10**9) for each in loaded]
+    old = None if replaces is None else tickets[replaces]
+    if not excess:
+        budget.reserve(cost, limit, old)
+        assert budget.held == sum(loaded) + cost
+        return
+    with pytest.raises(FeedFetchError, match=rf"\b{excess} over .*TOTAL_COST"):
+        budget.reserve(cost, limit, old)
+    assert budget.held == sum(loaded)
 
-    second.unload()
-    _load(first, 2 * COST)
+
+def test_total_counts_every_calendar_that_exists(budget):
+    feed = CalendarFeed("https://example.com/a")
+    previous = _load(feed, 2 * COST)
+    _load(feed, 2 * COST)
     assert budget.held == 2 * COST  # the replaced calendar is still in use here
+    with pytest.raises(FeedFetchError, match=rf"total .* to {3 * COST}, {COST} over"):
+        _load(feed, 2 * COST)
     del previous
     assert budget.held == COST
 
@@ -174,7 +197,7 @@ def test_failed_parse_returns_its_reservation(budget):
         patch("src.services.ical.Calendar.from_ical", side_effect=ValueError),
         pytest.raises(ValueError),
     ):
-        _load(feed, COST)
+        _load(feed, 2 * COST)
     assert budget.held == 0
 
 
@@ -190,11 +213,11 @@ def test_calendar_being_parsed_is_counted(budget):
 
     first, second = (CalendarFeed(f"https://example.com/{i}") for i in "ab")
     with patch("src.services.ical.Calendar.from_ical", side_effect=slow_parse):
-        thread = threading.Thread(target=_load, args=(first, COST))
+        thread = threading.Thread(target=_load, args=(first, 2 * COST))
         thread.start()
         assert parsing.wait(5)
         with pytest.raises(FeedFetchError, match="ICAL_MAX_TOTAL_COST"):
-            _load(second, COST)
+            _load(second, 2 * COST)
         proceed.set()
         thread.join(5)
     assert first.calendar is not None
@@ -220,22 +243,28 @@ def test_replaced_service_frees_its_calendars(monkeypatch, budget, fresh_service
 
 
 def test_cost_is_reported(monkeypatch, caplog, budget):
-    """In the tool result and the log, without the URL or a name made from it."""
-    monkeypatch.setenv("ICAL_MAX_TOTAL_COST", str(2 * COST - 1))
+    """In the tool result and the log, without the URL or a name made from it.
+
+    The second feed is refused for the room that refreshing the first one needs.
+    """
+    monkeypatch.setenv("ICAL_MAX_TOTAL_COST", str(3 * COST - 1))
     caplog.set_level(logging.INFO)
     with patch("src.services.ical.FeedDownloader.fetch", return_value=BODY):
         service = MultiCalendarService(
             [{"url": f"https://h.example/{path}"} for path in ("token-a", "token-b")]
         )
-    service.stop()
+        service.stop()
+        caplog.clear()
+        service.refresh_all_calendars()
 
     listed = service.get_feeds_list_resource()
     assert listed["cost"] == {
-        "total": COST, "max_total": 2 * COST - 1, "max_per_feed": 250_000,
+        "total": COST, "max_total": 3 * COST - 1, "max_per_feed": 250_000,
     }  # fmt: skip
     loaded, refused = listed["feeds"]
     assert (loaded["cost"], loaded["error"]) == (COST, None)
     assert refused["cost"] == 0
+    assert "to refresh" in refused["error"]
     assert "1 over the limit" in refused["error"]
     assert "ICAL_MAX_TOTAL_COST" in refused["error"]
 
@@ -244,29 +273,68 @@ def test_cost_is_reported(monkeypatch, caplog, budget):
     assert "h.example" not in line
 
 
-def _peak_of_a_full_budget(shape):
-    """Peak memory in MB of this process, after it loaded, refreshed and queried.
+# Shapes of a feed set that fills the budget: (shape, cost) per feed. The last feed of
+# each is refused, before it is parsed. Time zones alone cannot fill it.
+FULL = {
+    shape: [(shape, 45_000)] * 12 + [(shape, 240_000)]
+    for shape in SHAPES
+    if shape != "zones"
+} | {
+    "mixed": [
+        *[("properties", 95_000), ("one-emoji", 95_000), ("zoned-dates", 95_000)],
+        *[("year-days", 95_000), ("emoji-text", 95_000), ("properties", 240_000)],
+    ],
+    "two-large": [("properties", 195_000)] * 2 + [("one-emoji", 240_000)],
+}
 
-    Without the MCP response: its size follows ICAL_MAX_RESULT_CHARS, not the feeds.
-    """
-    count, components = SHAPES[shape]
-    each = _cost(*components(count)) / count
-    bodies = [
-        _calendar(*components(int(cost / each))) for cost in (240_000, 240_000, 100_000)
-    ]
-    service = MultiCalendarService([])
+
+async def _use(mcp, service, load_all):
+    async with Client(mcp) as client:
+
+        async def query(day):
+            result = await client.call_tool_mcp(
+                "get_events_between_dates",
+                {"start_date": f"2026-01-{day:02}", "end_date": "2026-12-31"},
+            )
+            assert not result.is_error
+            # As the HTTP transport encodes it. Text in it is JSON within JSON.
+            size = len(result.model_dump_json().encode())
+            assert size < 4 * service.max_result_chars
+
+        for day in (1, 2):
+            load_all()
+            await query(day)
+            for tool, arguments in (
+                ("search_calendar_events", {"query": "u"}),
+                ("analyze_calendar_conflicts", {"days_ahead": "365"}),
+            ):
+                result = await client.call_tool_mcp(tool, arguments)
+                assert not result.is_error
+        await asyncio.gather(*map(query, range(3, 7)))
+
+
+def _peak_of_a_full_budget(name):
+    """Peak memory in MB of this process, after loads, refreshes and MCP tool calls."""
+    bodies = []
+    for shape, cost in FULL[name]:
+        count, components = SHAPES[shape]
+        each = _cost(*components(count)) / count
+        bodies.append(_calendar(*components(int(cost / each))))
+    mcp = FastMCP("test")
+    service = MultiCalendarService([], mcp=mcp)
     service.stop()
-    for i, body in enumerate(bodies):
+    for i in range(len(bodies)):
         feed = CalendarFeed(f"https://h.example/{i}")
-        feed.load(body, 50_000)
         service.feeds[feed.id] = feed
-    for _ in range(2):  # refused, and with one feed less accepted
-        for feed, body in zip(service.feeds.values(), bodies, strict=True):
-            with suppress(FeedFetchError):
-                feed.load(body, 50_000)
-        feed.unload()
-    service.query_events("2026-01-01", "2026-12-31")
-    service.query_search("u")
+
+    def load_all():
+        *accepted, refused = zip(service.feeds.values(), bodies, strict=True)
+        for feed, body in accepted:
+            feed.load(body, 50_000)
+        with pytest.raises(FeedFetchError, match="ICAL_MAX_TOTAL_COST"):
+            refused[0].load(refused[1], 50_000)
+
+    asyncio.run(_use(mcp, service, load_all))
     unit = 2**20 if sys.platform == "darwin" else 2**10
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / unit
 
@@ -274,11 +342,12 @@ def _peak_of_a_full_budget(shape):
 @pytest.mark.skipif(
     "TEST_MEMORY" not in os.environ, reason="TEST_MEMORY not set: needs 700 MB"
 )
-@pytest.mark.parametrize("shape", SHAPES)
-def test_process_stays_under_700_mb(shape):
-    name = _peak_of_a_full_budget.__name__
-    code = f"from {__name__} import {name}; print({name}({shape!r}))"
+@pytest.mark.parametrize("name", FULL)
+def test_process_stays_under_700_mb(name):
+    peak = _peak_of_a_full_budget.__name__
+    code = f"from {__name__} import {peak}; print({peak}({name!r}))"
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
+    assert result.returncode == 0, result.stderr[-2000:]
     assert float(result.stdout.split()[-1]) < 700

@@ -4,6 +4,9 @@ The size of each feed is not enough to bound memory: there may be many feeds, an
 refresh holds the old and the new calendar of a feed at the same time. A reservation is
 made before a calendar is parsed and ends when the calendar object is freed, whoever
 held it last: the feed, a running query or a service that was replaced.
+
+What loads can also be refreshed: besides the loaded calendars there is always room for
+a second copy of the largest one. A service refreshes one feed at a time.
 """
 
 import itertools
@@ -31,14 +34,30 @@ class CostBudget:
         """The cost of the calendars that exist or are being parsed."""
         return sum(list(self._reserved.values()))
 
-    def reserve(self, cost: int, limit: int) -> int:
-        """Reserve ``cost`` and return the ticket, or raise FeedFetchError."""
+    def reserve(self, cost: int, limit: int, replaces: int | None = None) -> int:
+        """Reserve ``cost`` and return the ticket, or raise FeedFetchError.
+
+        ``replaces`` is the ticket of the calendar that the new one takes the place of.
+        """
         with self._reserve_lock:
+            others = [
+                other
+                for ticket, other in list(self._reserved.items())
+                if ticket != replaces
+            ]
             total = self.held + cost
             if total > limit:
                 raise FeedFetchError(
                     f"cost {cost} would raise the total of all loaded calendars to "
                     f"{total}, {total - limit} over the limit of {limit} "
+                    "(ICAL_MAX_TOTAL_COST)"
+                )
+            needed = sum(others) + cost + max(cost, *others, 0)
+            if needed > limit:
+                raise FeedFetchError(
+                    f"cost {cost} would leave no room to refresh the largest "
+                    f"calendar: all loaded calendars and a second copy of it need "
+                    f"{needed}, {needed - limit} over the limit of {limit} "
                     "(ICAL_MAX_TOTAL_COST)"
                 )
             ticket = next(self._tickets)
