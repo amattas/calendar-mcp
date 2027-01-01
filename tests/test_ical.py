@@ -471,7 +471,9 @@ class _FeedHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = self.server.route if self.path == "/feed" else self.path
+        # /feed/<anything> and /feed?<anything> too, so a test can add tokens
+        name = self.path.split("?")[0].split("/")[1]
+        path = self.server.route if name == "feed" else name
         self.server.seen.append((self.path, self.headers.get("Authorization")))
         try:
             getattr(self, "serve_" + path.strip("/").replace("-", "_"))()
@@ -501,6 +503,11 @@ class _FeedHandler(BaseHTTPRequestHandler):
         for _ in range(100):
             self.wfile.write(b"X")
             time.sleep(0.1)
+
+    def serve_malformed_headers(self):
+        """urllib3 logs a warning that quotes the URL."""
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nbroken header line\r\nX: y\r\n\r\n")
+        self.wfile.write(GOOD_FEED)
 
     def serve_redirect(self):
         location = self.server.location

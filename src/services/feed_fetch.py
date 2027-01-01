@@ -6,7 +6,6 @@ the number of redirects and the total time, and raises only errors whose text is
 to show to an MCP client (never the URL, which carries a secret token).
 """
 
-import logging
 import re
 import threading
 import time
@@ -17,10 +16,6 @@ from urllib.parse import unquote, urljoin
 import requests
 from urllib3.exceptions import LocationParseError
 from urllib3.util import parse_url
-
-# At DEBUG, urllib3 prints each request's path and query, where a feed's token is;
-# log redaction does not mask tokens shorter than MIN_URL_TOKEN_LENGTH.
-logging.getLogger("urllib3").setLevel(logging.INFO)
 
 DEFAULT_MAX_FEED_BYTES = 10 * 1024 * 1024
 DEFAULT_FETCH_TIMEOUT_SECONDS = 90

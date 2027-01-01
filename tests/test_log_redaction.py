@@ -23,6 +23,8 @@ from src import log_redaction, server
 from src.services.cache import Cache, MemoryBackend, cache_key_generator
 from src.services.ical import MultiCalendarService
 
+from .test_ical import _running_server
+
 SECRET = secrets.token_hex(16)
 R = "[REDACTED]"
 DROPPED = "[log record dropped: redaction failed]"
@@ -347,16 +349,61 @@ def test_entries_cached_by_older_versions_are_not_served(
     assert_no_markers(json.dumps(call(service)))
 
 
-def test_urllib3_request_lines_are_never_logged() -> None:
-    """Its DEBUG lines print the path, and short tokens are not redacted there."""
-    root = logging.getLogger()
-    previous = root.level
-    root.setLevel(logging.DEBUG)
-    try:
-        pool = logging.getLogger("urllib3.connectionpool")
-        assert not pool.isEnabledFor(logging.DEBUG)
-    finally:
-        root.setLevel(previous)
+# Too short to be registered for redaction, so nothing but the code keeps them out.
+SHORT = tuple(f"{letter}k{secrets.token_hex(4)}" for letter in "abc")
+
+
+@pytest.mark.parametrize(
+    ("config", "location"),
+    [
+        ('[{{"url": "{origin}/feed/{a}"}}]', None),
+        ('[{{"url": "{origin}/feed?key={a}"}}]', None),
+        ('[{{"url": "{origin}/feed?key={a}", "name": "{origin}/feed?key={a}"}}]', None),
+        ("{origin}/feed/{a}?x={b}", None),
+        ("{origin}/feed?x={a}&y=2,{b}=3,{c}", None),
+        ('[{{"url": "http://{a}:{b}@{host}/feed/{c}"}}]', None),
+        ('[{{"url": "{origin}/feed"}}]', "/malformed-headers/{a}?key={b}"),
+        ('[{{"url": "{origin}/feed"}}]', "http://{a}:{b}@{host}/good"),
+    ],
+    ids=[
+        "path", "query", "url-as-name", "bare-url", "bare-url-with-delimiter",
+        "userinfo", "redirect", "redirect-userinfo",
+    ],
+)  # fmt: skip
+def test_short_url_tokens_reach_no_tool_and_no_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fresh_services: None,
+    config: str,
+    location: str | None,
+) -> None:
+    """A real fetch whose reply makes urllib3 log the URL, with every level on."""
+    collector = _ToolCollector()
+    monkeypatch.setattr(server, "mcp", collector)
+    caplog.set_level(logging.DEBUG)
+    for name in ("urllib3", "urllib3.connection", "urllib3.connectionpool"):
+        caplog.set_level(logging.DEBUG, logger=name)
+    with _running_server() as feed_server:
+        host = f"127.0.0.1:{feed_server.server_port}"
+        values = dict(
+            zip("abc", SHORT, strict=True), host=host, origin=f"http://{host}"
+        )
+        feed_server.route = "/redirect" if location else "/malformed-headers"
+        feed_server.location = location.format(**values) if location else None
+        monkeypatch.setenv("ICAL_FEED_CONFIGS", config.format(**values))
+        service = server.get_ical_service()
+        assert service is not None
+        service.stop()
+        results = {
+            name: tool(**TOOL_ARGS.get(name, {}))
+            for name, tool in collector.tools.items()
+        }
+
+    assert {record.name for record in caplog.records} >= {"urllib3.connectionpool"}
+    assert len(service.feeds) == 1
+    exposed = (json.dumps(results) + caplog.text).casefold()
+    for token in SHORT:
+        assert token not in exposed
 
 
 def test_service_init_failure_logs_no_url(
@@ -402,17 +449,17 @@ PW_PARTS = (
 
 
 @pytest.mark.parametrize(
-    ("url", "name"),
+    ("url", "host"),
     [
-        (f"https://{USER}:{PW_PARTS[0]}@cal.invalid/x.ics", "cal"),
-        (f"https://{USER}:{'.'.join(PW_PARTS)}@cal.invalid/x.ics", "cal"),
-        (f"https://{USER}@cal.invalid:8443/x.ics", "cal"),
+        (f"https://{USER}:{PW_PARTS[0]}@cal.invalid/x.ics", "cal.invalid"),
+        (f"https://{USER}:{'.'.join(PW_PARTS)}@cal.invalid/x.ics", "cal.invalid"),
+        (f"https://{USER}@cal.invalid:8443/x.ics", "cal.invalid"),
         (
             f"https://{USER}:{PW_PARTS[0]}%40{PW_PARTS[1]}@www.cal.invalid/team",
-            "cal-team",
+            "www.cal.invalid",
         ),
-        (f"https://{USER.upper()}:{PW_PARTS[0]}@CAL.invalid/x.ics", "cal"),
-        (f"https://cal.invalid/feeds/{TOKEN}", "cal"),
+        (f"https://{USER.upper()}:{PW_PARTS[0]}@CAL.invalid/x.ics", "cal.invalid"),
+        (f"https://cal.invalid/feeds/{TOKEN}", "cal.invalid"),
         ("not a url", "calendar"),
     ],
     ids=[
@@ -430,7 +477,7 @@ def test_generated_feed_name_carries_no_url_secret(
     caplog: pytest.LogCaptureFixture,
     fresh_services: None,
     url: str,
-    name: str,
+    host: str,
 ) -> None:
     monkeypatch.setenv("ICAL_FEED_CONFIGS", json.dumps([{"url": url}]))
     monkeypatch.setattr("requests.Session.send", _connection_error)
@@ -439,7 +486,7 @@ def test_generated_feed_name_carries_no_url_secret(
     assert service is not None
     # The name MCP clients see (list_feeds, event source_feed_name) and the logs.
     [feed] = service.list_feeds()
-    assert feed["name"] == name
+    assert feed["name"] == f"{host}-{feed['id']}"
     exposed = (feed["name"] + caplog.text).casefold()
     for fragment in (USER, *PW_PARTS, TOKEN):
         assert fragment.casefold() not in exposed

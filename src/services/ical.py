@@ -14,12 +14,7 @@ from dateutil import parser as date_parser
 from dateutil.tz import UTC
 from icalendar import Calendar, Component
 
-from ..log_redaction import (
-    MIN_URL_TOKEN_LENGTH,
-    register_secrets,
-    safe_url,
-    url_secrets,
-)
+from ..log_redaction import register_secrets, safe_url, url_secrets
 from . import expansion
 from .cache import CacheConfig, CacheTTL, cache_aside
 from .expansion import ExpansionGuard, expand_events
@@ -55,36 +50,27 @@ class CalendarFeed:
         # Scheme and host: all that tool results and logs may show of the URL.
         self.public_url = safe_url(url)
         self.downloader = FeedDownloader(url)
-        self.name = name or self._generate_name_from_url(url)
         # MD5 used only for a short, stable identifier (not for security)
         self.id = hashlib.md5(url.encode(), usedforsecurity=False).hexdigest()[:8]
+        if name and "://" in name:
+            logger.warning("Feed %s: a URL is not usable as a feed name", self.id)
+            name = None
+        self.name = name or self._generated_name()
         self.calendar: Calendar | None = None
         self.last_fetch: datetime | None = None
         self.error: str | None = None
 
-    def _generate_name_from_url(self, url: str) -> str:
-        """Generate a default name from URL: first host label, plus a short path part.
+    def _generated_name(self) -> str:
+        """A default name: the URL's host and the feed ID.
 
-        The name is logged and returned to MCP clients, so it never comes from the
-        netloc (which carries ``user:password@``) and never includes a path segment
-        long enough to be a token (MIN_URL_TOKEN_LENGTH, as for log redaction).
+        The name is logged and returned to MCP clients. The path and the query can
+        hold a token of any length, so no part of them is used.
         """
         try:
-            parts = urlsplit(url)
-            host = parts.hostname or ""  # lowercased, no userinfo, no port
+            host = urlsplit(self.url).hostname  # no userinfo, no port
         except ValueError:
-            return "calendar"
-        domain = host.removeprefix("www.").split(".")[0]
-        if not domain:
-            return "calendar"
-        segment = parts.path.strip("/").split("/")[-1]
-        if (
-            segment
-            and not segment.endswith(".ics")
-            and len(segment) < MIN_URL_TOKEN_LENGTH
-        ):
-            return f"{domain}-{segment}"
-        return domain
+            host = None
+        return f"{host or 'calendar'}-{self.id}"
 
 
 class MultiCalendarService:

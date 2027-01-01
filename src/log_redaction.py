@@ -11,6 +11,10 @@ the record factory runs), text written to stdout/stderr without ``logging``, and
 partial values (a secret split across a word boundary or truncated is not matched;
 uvicorn's request lines are the exception, see ``_REQUEST_LINE_TARGET``).
 
+Records of the HTTP client libraries (``_HTTP_CLIENT_LOGGERS``) are different: they
+quote request URLs, whose tokens may be too short to register or may come from a
+redirect. Their text arguments are never printed, whatever is registered.
+
 Values shorter than ``MIN_REDACTED_LENGTH`` are never registered: masking a short
 string everywhere would mangle every log line that happens to contain it.
 """
@@ -47,6 +51,9 @@ _REQUEST_LINE_TARGET = {
     '%s - "WebSocket %s" 403': 1,
     '%s - "WebSocket %s" %d': 1,
 }
+# The libraries that fetch feeds: no URL, path or header they log may be printed.
+_HTTP_CLIENT_LOGGERS = re.compile(r"(urllib3|requests)(\.|$)")
+_URL = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
 # An ASGI scope (logged by uvicorn.asgi at trace level): its path keys follow the
 # allowlist, its query string, root path and headers are always replaced.
 _ASGI_SCOPE_TYPES = ("http", "websocket")
@@ -94,6 +101,19 @@ def _redacted_like(value: object) -> object:
 def _is_asgi_scope(mapping: Mapping[Any, object]) -> bool:
     kind = mapping.get("type")
     return isinstance(kind, str) and kind in _ASGI_SCOPE_TYPES and "path" in mapping
+
+
+def _hide_client_arguments(record: logging.LogRecord) -> None:
+    """Keep what an HTTP client library says and its numbers; drop all it quotes."""
+    args = record.args if isinstance(record.args, tuple) else (record.args,)
+    hidden = tuple(a if isinstance(a, int | float) else _REDACTED for a in args)
+    try:
+        message = record.msg % hidden if record.args else record.msg
+    except TypeError, ValueError:
+        message = _DROPPED
+    record.msg, record.args = _URL.sub(_REDACTED, message), ()
+    # Exceptions quote URLs, and header errors quote what the server sent.
+    record.exc_info = record.exc_text = record.stack_info = None
 
 
 class _SecretRedactingFilter(logging.Filter):
@@ -202,6 +222,8 @@ class _SecretRedactingFilter(logging.Filter):
             # A message object is rendered once, here, so a raising __str__ cannot
             # break the record (or a handler) later.
             record.msg = _safe_str(record.msg)
+        if _HTTP_CLIENT_LOGGERS.match(record.name):
+            _hide_client_arguments(record)
         if not self._secrets:
             return True
         msg, args = record.msg, record.args
@@ -294,6 +316,9 @@ def url_secrets(url: str | None) -> list[str]:
     values = [url]
     try:
         parts = urllib.parse.urlsplit(url)
+        if "@" in parts.netloc:  # also as it is requested, without the userinfo
+            host = parts.netloc.rpartition("@")[2]
+            values.append(parts._replace(netloc=host).geturl())
         password = parts.password
     except ValueError:
         return values

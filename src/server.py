@@ -7,6 +7,7 @@ A specialized MCP server for iCalendar feed management and event queries
 import json
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,33 @@ _ical_service: MultiCalendarService | None = None
 _ical_service_config: str | None = None  # Track the config used to create the service
 _cache_service: Cache | None = None
 _cache_initialized = False
+
+
+# One feed of a delimited config: ``Name=URL`` or a bare URL. A bare URL may hold "="
+# itself (``https://host/feed?x=1``), so the name ends before the scheme.
+_DELIMITED_FEED = re.compile(
+    r"(?:(?P<name>[^=]*)=)?\s*(?P<url>[a-z][a-z0-9+.-]*://.*)", re.IGNORECASE
+)
+
+
+def _parse_delimited_feeds(text: str, delimiter: str) -> list[dict[str, str]]:
+    """The feeds of a ``Name=URL;Name=URL`` config."""
+    feeds: list[dict[str, str]] = []
+    skipped = 0
+    for part in filter(None, map(str.strip, text.split(delimiter))):
+        match = _DELIMITED_FEED.fullmatch(part)
+        if match and "://" not in (match["name"] or ""):
+            feeds.append({"name": (match["name"] or "").strip(), "url": match["url"]})
+        else:  # perhaps the rest of a URL: a name made from it could expose a token
+            skipped += 1
+    if skipped:
+        logger.warning(
+            "Ignored %d part(s) of ICAL_FEED_CONFIGS without a URL. Use the JSON "
+            "format for URLs that contain '%s'",
+            skipped,
+            delimiter,
+        )
+    return feeds
 
 
 def get_ical_service() -> MultiCalendarService | None:
@@ -141,17 +169,7 @@ def get_ical_service() -> MultiCalendarService | None:
                 delimiter = ";" if ";" in configs_str else ","
                 # Only split if we don't see JSON structures
                 if '"url"' not in configs_str and '"name"' not in configs_str:
-                    for part in configs_str.split(delimiter):
-                        part = part.strip()
-                        if not part:
-                            continue
-                        if "=" in part:
-                            name, url = part.split("=", 1)
-                            feed_configs.append(
-                                {"name": name.strip(), "url": url.strip()}
-                            )
-                        else:
-                            feed_configs.append({"name": None, "url": part.strip()})
+                    feed_configs = _parse_delimited_feeds(configs_str, delimiter)
                     if feed_configs:
                         logger.info(
                             f"Parsed {len(feed_configs)} feeds from delimited config"
