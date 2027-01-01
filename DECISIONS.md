@@ -150,7 +150,7 @@ implementation.
    an error above it), 2,000 occurrences per recurring event (`ICAL_MAX_OCCURRENCES_PER_EVENT`),
    10,000 events per feed (`ICAL_MAX_OCCURRENCES_PER_FEED`). Fixed: 500,000 steps per rule, 3 s CPU
    per feed, 1,440 times of day per rule, 10,000 overlapping pairs in conflict detection. One result
-   holds at most 10,000,000 characters of event text (`ICAL_MAX_RESULT_CHARS`), shared out so that
+   holds at most 1,000,000 bytes of events as JSON (`ICAL_MAX_RESULT_CHARS`), shared out so that
    one feed cannot crowd out the others. What is cut is reported with `truncated` and `warnings`,
    never dropped silently.
 
@@ -168,11 +168,16 @@ properties and rule values per feed and in total, and reject feeds over the cap.
    rerun it with `TEST_MEMORY=1` when icalendar is upgraded.
 3. **The total counts calendar objects, not feeds.** The cost is reserved before the parse and given
    back when the object is freed, so the old copy during a refresh and a copy held by a query count
-   too. The price: a refresh needs free budget for a second copy of the feed.
+   too. **What loads can also refresh:** a feed is accepted only if the loaded calendars plus a second
+   copy of the largest stay within the total. Refreshes run one at a time, so one copy is enough.
 4. **A replaced service is closed**, not only stopped: its calendars are freed before the next service
    loads, and a refresh still in progress loads nothing.
 5. **Each parse starts with an empty time zone cache.** icalendar keeps custom time zones by name for
    the whole process, so one feed's definition was used for another feed's events, and a feed with new
    names at every refresh added memory without limit.
 6. **The in-memory cache holds at most 10 million characters**, oldest entries out first.
-7. **Not covered by the budget:** the response to a query, bounded by `ICAL_MAX_RESULT_CHARS` only.
+7. **The result of a query has its own limit,** `ICAL_MAX_RESULT_CHARS`, enforced while events are
+   collected: occurrences are built one at a time, counted as the JSON that is sent, and reading stops
+   at the first that does not fit. The default was 10,000,000 at first. FastMCP converts a result to
+   JSON and back twice and keeps it as text and as structured data, about 11 copies at the peak, so
+   its memory follows this limit. Dropping one of the two forms would change what clients receive.

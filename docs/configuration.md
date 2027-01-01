@@ -38,7 +38,7 @@ positive integer; anything else is ignored with a warning and the default applie
 | `ICAL_MAX_QUERY_DAYS`            | `366`      | Date range of one query                                  |
 | `ICAL_MAX_OCCURRENCES_PER_EVENT` | `2000`     | Occurrences returned for each recurring event, per query |
 | `ICAL_MAX_OCCURRENCES_PER_FEED`  | `10000`    | Events returned from each feed, per query or search      |
-| `ICAL_MAX_RESULT_CHARS`          | `10000000` | Characters of event text in one result                   |
+| `ICAL_MAX_RESULT_CHARS`          | `1000000`  | Size of the events in one result, as JSON in UTF-8 bytes |
 
 **Feed downloads.** At most 5 redirects are followed. A feed that is too large, holds too many
 events, costs too much memory, is too slow or redirects too often is reported as an error and keeps its last good data;
@@ -60,13 +60,23 @@ cost: 1 unit is at most 0.5 KB while the feed loads. The cost is counted before 
 
 Text takes 1 byte per character, but 2 or 4 in all of the feed once it holds one character outside
 Latin-1 or one emoji. As an example, an event with 12 properties, two attendees and a description of
-200 characters costs about 24, or 41 in a feed with emoji. The defaults then admit 10,500 such events
-in one feed and 25,000 in total (6,100 and 14,700 with emoji).
+200 characters costs about 24, or 41 in a feed with emoji.
 
-`ICAL_MAX_TOTAL_COST` covers every calendar in the process. During a refresh that is the old and the
-new calendar of a feed, so a refresh needs as much free budget as the feed costs: keep the sum of all
-feeds plus the largest one under the limit. Otherwise feeds load at the start but are refused at each
-refresh, and keep their old data with an error. Two feeds of 200,000 use the default total in full.
+`ICAL_MAX_TOTAL_COST` covers every calendar in the process. A refresh holds the old and the new
+calendar of a feed, and feeds are refreshed one at a time. So a feed is accepted only if the sum of all
+loaded feeds plus the largest one once more stays within the limit, and what loads can also refresh.
+Feeds load in the order of the configuration: put the important ones first. A feed that grows is
+checked again at each refresh, and keeps its old data if it no longer fits. The defaults admit:
+
+| Feeds of equal size | Cost of each | Events as above, each feed | Together | With emoji, together |
+| ------------------- | ------------ | -------------------------- | -------- | -------------------- |
+| 1                   | 250,000      | 10,500                     | 10,500   | 6,100                |
+| 2                   | 200,000      | 8,400                      | 16,800   | 9,800                |
+| 5                   | 100,000      | 4,200                      | 21,000   | 12,200               |
+| 10                  | 54,500       | 2,300                      | 23,000   | 13,300               |
+
+One feed of 250,000 leaves 100,000 for all others. With a higher `ICAL_MAX_FEED_COST`, set the total to
+at least twice that value.
 
 `get_calendar_feeds` returns the `cost` and `error` of each feed, the total and both limits. The log
 has one line per load with the feed ID, its cost and the total. The error of a refused feed says
@@ -74,11 +84,9 @@ which limit it exceeds and by how much. To admit it, raise that limit and the co
 most 0.5 MB per 1,000 units.
 
 Measured on macOS at the default limits, with feeds of many shapes that use the whole budget: loads
-and refreshes peak at 530 MB resident, with refused hostile feeds included. Queries add several times
-the size of their result while the response is encoded. Memory in use then peaked at 580 MB in the
-worst mix of feeds and queries. Resident memory went higher, up to 1,370 MB in a series of queries
-with results of 10 million emoji, because macOS counts freed blocks until it needs them. Linux was not
-measured. If memory is tight, lower `ICAL_MAX_RESULT_CHARS` first.
+and refreshes peak at 410 MB resident, with refused hostile feeds included. A response takes several
+times `ICAL_MAX_RESULT_CHARS` while it is encoded. With queries, 4 of them at once included, the peak
+was 540 MB resident and 340 MB in use; with 40 at once, 650 MB resident. Linux was not measured.
 
 **Credentials.** `https://user:password@host/...` sends Basic credentials to that scheme, host and
 port only. A redirect to any other, including from `http` to `https` on the same host, is followed
@@ -110,6 +118,12 @@ query: a recurrence rule that needs more than 500,000 steps from its start to th
 (about a year of a per-minute rule), or that has no occurrence within 400 years, is omitted; and
 reading events stops after 3 seconds of CPU time. Single events are read before recurring ones, so
 that limit cuts recurring events first. Conflict detection checks at most 10,000 overlapping pairs.
+
+`ICAL_MAX_RESULT_CHARS` holds about 1,400 of the events described above. Each feed has an equal share
+of it, and what small feeds leave goes to larger ones. Reading a feed stops at the first event that
+does not fit in its share: ask for a shorter range, or for one feed. The conflict tools see only the
+events that fit. The response itself is two to three times as large, because MCP sends the result as
+text and as structured data.
 
 ## HTTP Mode
 

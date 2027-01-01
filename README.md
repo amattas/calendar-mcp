@@ -55,12 +55,12 @@ python scripts/verify_auth.py --domain localhost:8080 --no-https
 - `ICAL_MAX_FEED_BYTES` - Largest feed accepted, decompressed (default: `10485760`, 10 MiB)
 - `ICAL_MAX_FEED_EVENTS` - Most events accepted in one feed (default: `50000`)
 - `ICAL_MAX_FEED_COST` - Largest memory cost accepted for one feed (default: `250000`; how to read a cost: [docs/configuration.md](docs/configuration.md))
-- `ICAL_MAX_TOTAL_COST` - Largest memory cost of all loaded calendars, both copies of a feed during its refresh included (default: `600000`)
+- `ICAL_MAX_TOTAL_COST` - Largest memory cost of all loaded calendars plus a second copy of the largest, for its refresh (default: `600000`)
 - `ICAL_FETCH_TIMEOUT_SECONDS` - Total time for one feed download (default: `90`)
 - `ICAL_MAX_QUERY_DAYS` - Longest date range of one query (default: `366`)
 - `ICAL_MAX_OCCURRENCES_PER_EVENT` - Occurrences returned per recurring event and query (default: `2000`)
 - `ICAL_MAX_OCCURRENCES_PER_FEED` - Events returned per feed and query (default: `10000`)
-- `ICAL_MAX_RESULT_CHARS` - Event text in one result, in characters (default: `10000000`)
+- `ICAL_MAX_RESULT_CHARS` - Size of the events in one result, as JSON in UTF-8 bytes (default: `1000000`)
 
 **HTTP Mode:**
 - `MCP_API_KEY` - API key for path authentication; required unless `HOST` is a loopback address (see [Authentication](#authentication))
