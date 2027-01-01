@@ -500,6 +500,20 @@ class _FeedHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"X")
             time.sleep(0.1)
 
+    def serve_late_body(self):
+        """The headers end after the deadline, then the body drips."""
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nX: ")
+        for byte in b"X" * 12 + b"\r\n\r\n" + b"X" * 100:
+            self.wfile.write(bytes([byte]))
+            time.sleep(0.1)
+
+    def serve_stall_after_a_chunk(self):
+        self.send_response(200)
+        self.end_headers()
+        for seconds in (0.5, 3):  # so that the deadline comes before a read timeout
+            self.wfile.write(b"X" * 32768)
+            time.sleep(seconds)
+
     def serve_malformed_headers(self):
         """urllib3 logs a warning that quotes the URL."""
         self.wfile.write(b"HTTP/1.1 200 OK\r\nbroken header line\r\nX: y\r\n\r\n")
@@ -574,6 +588,8 @@ def loaded_feed(monkeypatch, feed_server):
         ("/redirect-loop", "redirects"),
         ("/drip-body", "timed out"),
         ("/drip-headers", "timed out"),
+        ("/late-body", "timed out"),
+        ("/stall-after-a-chunk", "timed out"),
     ],
 )
 def test_hostile_feed_is_rejected_before_parsing(
@@ -592,6 +608,12 @@ def test_hostile_feed_is_rejected_before_parsing(
     assert time.monotonic() - started < 5
     parse.assert_not_called()
     assert feed.calendar is previous
+    if reason == "timed out" and route != "/drip-headers":
+        download = feed.downloader._abandoned
+        download.join(2)  # not for the 10 s that the server takes
+        assert not download.is_alive()
+        assert download.body is None
+        assert download.error.__traceback__ is None
 
 
 def test_redirect_is_followed_without_reading_its_body(feed_server, loaded_feed):

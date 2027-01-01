@@ -6,6 +6,7 @@ the number of redirects and the total time, and raises only errors whose text is
 to show to an MCP client (never the URL, which carries a secret token).
 """
 
+import contextlib
 import re
 import threading
 import time
@@ -127,6 +128,7 @@ class _Download(threading.Thread):
         self._max_bytes = max_bytes
         self._timeout = timeout
         self._deadline = time.monotonic() + timeout
+        self._response: requests.Response | None = None  # being read
         self.body: bytes | None = None
         self.error: Exception | None = None
 
@@ -134,7 +136,23 @@ class _Download(threading.Thread):
         try:
             self.body = self._fetch()
         except Exception as exc:  # re-raised in the waiting thread
-            self.error = exc
+            # Without the traceback, whose frames keep the partial body alive.
+            self.error = exc.with_traceback(None)
+
+    def abandon(self) -> None:
+        """Called by the waiting thread after the deadline: end the read in progress.
+
+        It may never return: a server that sends a byte now and then keeps it waiting
+        for a full chunk. Before the headers are complete there is nothing to end: that
+        thread holds 100 header lines of 64 KiB at most, the limits of http.client.
+        """
+        if self._response is not None:
+            with contextlib.suppress(OSError, RuntimeError, ValueError):  # has ended
+                self._response.raw.shutdown()
+
+    def _check_deadline(self) -> None:
+        if time.monotonic() >= self._deadline:  # nobody is waiting any more
+            raise FeedTimeoutError
 
     def _fetch(self) -> bytes:
         target = _Target.parse(self._url)
@@ -149,6 +167,8 @@ class _Download(threading.Thread):
                     allow_redirects=False,
                     timeout=self._timeout,
                 ) as response:
+                    self._response = response  # before the check, see abandon()
+                    self._check_deadline()
                     if response.status_code not in _REDIRECT_STATUSES:
                         response.raise_for_status()
                         return self._read(response)
@@ -167,16 +187,17 @@ class _Download(threading.Thread):
                 raise FeedFetchError(
                     f"larger than {self._max_bytes} bytes (ICAL_MAX_FEED_BYTES)"
                 )
-            if time.monotonic() > self._deadline:  # nobody is waiting any more
-                raise FeedTimeoutError
+            self._check_deadline()
+        self._check_deadline()  # the end can be the work of abandon()
         return bytes(body)
 
 
 class FeedDownloader:
     """Downloads one feed; at most one download of it is in flight.
 
-    A download that outlives its deadline is abandoned, not killed (Python cannot).
-    Refusing to start another until it ends keeps a stalling server to one thread.
+    A download that outlives its deadline is abandoned: its connection is shut down,
+    which ends it and frees what it read. Python cannot kill a thread that is not
+    reading yet, so no other download starts until the last one has ended.
     """
 
     def __init__(self, url: str) -> None:
@@ -196,6 +217,7 @@ class FeedDownloader:
         download.join(timeout)
         if download.is_alive():
             self._abandoned = download
+            download.abandon()
             raise FeedTimeoutError
         self._abandoned = None
         if download.body is None:
