@@ -1,7 +1,9 @@
 """Service for fetching and caching multiple named iCalendar feeds"""
 
+import gc
 import hashlib
 import logging
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from datetime import date, datetime, timedelta
 from threading import Lock, Timer
@@ -18,7 +20,12 @@ from ..log_redaction import register_secrets, safe_url, url_secrets
 from . import expansion
 from .cache import CacheConfig, CacheTTL, cache_aside
 from .expansion import ExpansionGuard, expand_events
-from .feed_budget import BUDGET, DEFAULT_MAX_FEED_COST, DEFAULT_MAX_TOTAL_COST
+from .feed_budget import (
+    BUDGET,
+    DEFAULT_MAX_FEED_COST,
+    DEFAULT_MAX_TOTAL_COST,
+    MemoryCheck,
+)
 from .feed_fetch import (
     DEFAULT_FETCH_TIMEOUT_SECONDS,
     DEFAULT_MAX_FEED_BYTES,
@@ -90,18 +97,39 @@ class CalendarFeed:
                 # Forgets the time zones of earlier feeds: icalendar would use the first
                 # zone it ever saw for every feed that has one of the same name.
                 icalendar.use_zoneinfo()  # type: ignore[no-untyped-call]
+                check = MemoryCheck()
                 calendar = Calendar.from_ical(filtered.text)
+                if check.exceeded(cost):
+                    raise FeedFetchError(
+                        f"used more memory than its cost of {cost} allows; the new "
+                        "copy was discarded"
+                    )
         except BaseException:
             BUDGET.release(ticket)
             raise
-        BUDGET.release_with(ticket, calendar)
-        self.calendar, self.load_warnings = calendar, filtered.warnings
-        self.cost, self._reservation = cost, ticket
+        self._replace(calendar, filtered.warnings, cost, ticket)
         return calendar
 
     def unload(self) -> None:
-        self.calendar, self.load_warnings = None, []
-        self.cost, self._reservation = 0, None
+        self._replace(None, [], 0, None)
+
+    def _replace(
+        self,
+        calendar: Calendar | None,
+        warnings: list[str],
+        cost: int,
+        reservation: int | None,
+    ) -> None:
+        """Free the old calendar, then its budget.
+
+        Both are for the caller to serialize: a query must not hold the old calendar.
+        """
+        previous = weakref.ref(self.calendar) if self.calendar is not None else None
+        self.calendar, self.load_warnings, self.cost = calendar, warnings, cost
+        if previous is not None and previous() is not None:
+            gc.collect()  # a reference cycle keeps it alive
+        BUDGET.release(self._reservation)
+        self._reservation = reservation
 
     def _generated_name(self) -> str:
         """A default name: the URL's host and the feed ID.

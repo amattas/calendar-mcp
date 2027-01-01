@@ -1,6 +1,7 @@
 """The cost budget: what items cost, and the limits per feed and for the process."""
 
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import threading
 import tracemalloc
+import weakref
 from collections import Counter
 from unittest.mock import patch
 
@@ -17,8 +19,8 @@ from fastmcp import Client, FastMCP
 from icalendar import Calendar
 
 from src import server
-from src.services import feed_filter, ical
-from src.services.feed_budget import BYTES_PER_UNIT, CostBudget
+from src.services import feed_budget, feed_filter, ical
+from src.services.feed_budget import BYTES_PER_UNIT, CostBudget, MemoryCheck
 from src.services.feed_fetch import FeedFetchError
 from src.services.ical import CalendarFeed, MultiCalendarService
 
@@ -376,15 +378,85 @@ def test_admission_leaves_room_for_a_refresh(loaded, replaces, cost, excess):
     assert budget.held == sum(loaded)
 
 
-def test_total_counts_every_calendar_that_exists(budget):
-    feed = CalendarFeed("https://example.com/a")
-    previous = _load(feed, 2 * COST)
-    _load(feed, 2 * COST)
-    assert budget.held == 2 * COST  # the replaced calendar is still in use here
-    with pytest.raises(FeedFetchError, match=rf"total .* to {3 * COST}, {COST} over"):
-        _load(feed, 2 * COST)
-    del previous
+@pytest.fixture
+def no_gc():
+    """Only an explicit collection frees reference cycles."""
+    gc.disable()
+    yield
+    gc.enable()
+
+
+@pytest.mark.parametrize("cycle", [False, True], ids=["bad-line", "reference-cycle"])
+def test_every_refresh_finds_its_budget(monkeypatch, budget, no_gc, cycle):
+    """Also if the old calendar is in a reference cycle, as a line that the library
+    cannot parse used to cause: its memory and its cost are free before the next one.
+    """
+    body = _calendar(*_events(50, "DTEND:x"))
+    cost = feed_filter.filter_feed(body, 50).cost
+    parse = Calendar.from_ical
+
+    def parse_into_cycle(text):
+        calendar = parse(text)
+        calendar.cycle = calendar
+        return calendar
+
+    if cycle:
+        monkeypatch.setattr(ical.Calendar, "from_ical", parse_into_cycle)
+    feeds = [CalendarFeed(f"https://example.com/{i}") for i in range(3)]
+    for _ in range(4):
+        for feed in feeds:
+            old = weakref.ref(feed.calendar) if feed.calendar else lambda: None
+            feed.load(body, 50, cost, 4 * cost)
+            assert old() is None
+    assert budget.held == sum(feed.cost for feed in feeds) == 3 * cost
+    for feed in feeds:
+        feed.unload()
+    assert budget.held == 0
+
+
+@pytest.mark.parametrize("measure", ["objects", "bytes"])
+def test_feed_that_takes_more_memory_than_its_cost_is_discarded(
+    monkeypatch, budget, measure
+):
+    """The defence against a kind of value that WEIGHTS gets wrong."""
+    with patch("src.services.ical.FeedDownloader.fetch", return_value=BODY):
+        service = MultiCalendarService(
+            [{"url": "https://h.example/secret", "name": "n"}]
+        )
+        service.stop()
+        [feed] = service.feeds.values()
+        previous = feed.calendar
+        if measure == "objects":
+            monkeypatch.setattr(feed_budget, "_BLOCKS_PER_UNIT", 0)
+            monkeypatch.setattr(feed_budget, "_SPARE_BLOCKS", -(10**9))
+        else:
+            peaks = iter([0, 2 * COST * BYTES_PER_UNIT + 128 * 2**20 + 1])
+            monkeypatch.setattr(MemoryCheck, "_peak_bytes", lambda _: next(peaks))
+        [result] = service.refresh_all_calendars()["results"]
+    assert result["status"] == "error"
+    assert f"used more memory than its cost of {COST} allows" in result["error"]
+    assert "secret" not in result["error"]
+    assert feed.calendar is previous
     assert budget.held == COST
+
+
+@pytest.mark.parametrize(
+    ("make", "exceeded"),
+    [
+        (lambda: [object() for _ in range(1_100_000)], True),
+        (lambda: [object() for _ in range(900_000)], False),
+        (
+            lambda: [cycle.append(cycle) for cycle in ([] for _ in range(1_100_000))],
+            False,
+        ),
+    ],
+    ids=["objects", "within-the-spare-room", "garbage"],
+)
+def test_memory_check_counts_objects_in_use(no_gc, make, exceeded):
+    check = MemoryCheck()
+    kept = make()
+    assert check.exceeded(0) is exceeded
+    del kept
 
 
 def test_failed_parse_returns_its_reservation(budget):

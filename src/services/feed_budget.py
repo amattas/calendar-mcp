@@ -2,18 +2,18 @@
 
 The size of each feed is not enough to bound memory: there may be many feeds, and a
 refresh holds the old and the new calendar of a feed at the same time. A reservation is
-made before a calendar is parsed and ends when the calendar object is freed, whoever
-held it last: the feed, a running query or a service that was replaced.
+made before a calendar is parsed, and released by whoever replaces or drops the calendar.
 
 What loads can also be refreshed: besides the loaded calendars there is always room for
 a second copy of the largest one. A service refreshes one feed at a time.
+
+``MemoryCheck`` is the second line: it compares what a parse really took with its cost.
 """
 
+import gc
 import itertools
+import sys
 import threading
-import weakref
-
-from icalendar import Calendar
 
 from .feed_fetch import FeedFetchError
 
@@ -21,20 +21,24 @@ DEFAULT_MAX_FEED_COST = 250_000
 DEFAULT_MAX_TOTAL_COST = 600_000
 # What one unit of cost may take, see feed_filter.WEIGHTS.
 BYTES_PER_UNIT = 500
+# Python objects per unit of cost in a parsed calendar: at most 4 measured.
+_BLOCKS_PER_UNIT = 10
+# Room for what other threads do during the parse, such as encoding responses.
+_SPARE_BLOCKS = 1_000_000
+_SPARE_BYTES = 128 * 2**20
 
 
 class CostBudget:
     def __init__(self) -> None:
         self._reserve_lock = threading.Lock()
         self._tickets = itertools.count()
-        # Releasing takes no lock: it can happen at any point of any thread, also in
-        # the middle of reserve(). Adding and removing a key are atomic.
         self._reserved: dict[int, int] = {}
 
     @property
     def held(self) -> int:
         """The cost of the calendars that exist or are being parsed."""
-        return sum(list(self._reserved.values()))
+        with self._reserve_lock:
+            return sum(self._reserved.values())
 
     def reserve(self, cost: int, limit: int, replaces: int | None = None) -> int:
         """Reserve ``cost`` and return the ticket, or raise FeedFetchError.
@@ -43,11 +47,9 @@ class CostBudget:
         """
         with self._reserve_lock:
             others = [
-                other
-                for ticket, other in list(self._reserved.items())
-                if ticket != replaces
+                other for ticket, other in self._reserved.items() if ticket != replaces
             ]
-            total = self.held + cost
+            total = sum(self._reserved.values()) + cost
             if total > limit:
                 raise FeedFetchError(
                     f"cost {cost} would raise the total of all loaded calendars to "
@@ -66,13 +68,43 @@ class CostBudget:
             self._reserved[ticket] = cost
             return ticket
 
-    def release(self, ticket: int) -> None:
-        self._reserved.pop(ticket, None)
-
-    def release_with(self, ticket: int, calendar: Calendar) -> None:
-        """Keep the reservation until ``calendar`` is freed."""
-        weakref.finalize(calendar, self.release, ticket).atexit = False
+    def release(self, ticket: int | None) -> None:
+        """Give back a reservation; None stands for none."""
+        if ticket is not None:
+            with self._reserve_lock:
+                del self._reserved[ticket]
 
 
 # One for the process, because memory is.
 BUDGET = CostBudget()
+
+
+class MemoryCheck:
+    """Measures from its creation on whether a parse took more than its cost allows.
+
+    Both measures are cheap and cover the whole process, so they have spare room and only
+    catch a gross mismatch: a kind of value that is missing or wrong in ``WEIGHTS``.
+    """
+
+    def __init__(self) -> None:
+        self._blocks = sys.getallocatedblocks()
+        self._peak = self._peak_bytes()
+
+    @staticmethod
+    def _peak_bytes() -> int:
+        """The most resident memory this process ever had; 0 on Windows."""
+        if sys.platform == "win32":
+            return 0
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak if sys.platform == "darwin" else peak * 1024
+
+    def exceeded(self, cost: int) -> bool:
+        if self._peak_bytes() - self._peak > 2 * cost * BYTES_PER_UNIT + _SPARE_BYTES:
+            return True
+        allowed = self._blocks + cost * _BLOCKS_PER_UNIT + _SPARE_BLOCKS
+        if sys.getallocatedblocks() <= allowed:
+            return False
+        gc.collect()  # objects in reference cycles do not count
+        return sys.getallocatedblocks() > allowed
