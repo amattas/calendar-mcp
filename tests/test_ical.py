@@ -5,6 +5,7 @@ import gzip
 import io
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
@@ -15,6 +16,7 @@ import requests
 from icalendar import Calendar, Event
 
 from src.services import expansion
+from src.services.feed_fetch import FeedDownloader
 from src.services.ical import CalendarFeed, MultiCalendarService
 
 
@@ -444,7 +446,12 @@ BASIC_AUTH = "Basic " + base64.b64encode(b"user:pw").decode()
 class _FeedServer(ThreadingHTTPServer):
     daemon_threads = True
     route = "/good"
+    location: str | None = None  # where /redirect points
     redirect_bytes_sent = 0
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.seen: list[tuple[str, str | None]] = []  # (path, Authorization)
 
 
 class _FeedHandler(BaseHTTPRequestHandler):
@@ -465,6 +472,7 @@ class _FeedHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.server.route if self.path == "/feed" else self.path
+        self.server.seen.append((self.path, self.headers.get("Authorization")))
         try:
             getattr(self, "serve_" + path.strip("/").replace("-", "_"))()
         except OSError:
@@ -494,6 +502,10 @@ class _FeedHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"X")
             time.sleep(0.1)
 
+    def serve_redirect(self):
+        location = self.server.location
+        self._send(b"", 302, **({} if location is None else {"Location": location}))
+
     def serve_redirect_loop(self):
         self._send(b"", 302, Location="/redirect-loop")
 
@@ -515,12 +527,24 @@ class _FeedHandler(BaseHTTPRequestHandler):
         self._send(GOOD_FEED if authorized else b"", 200 if authorized else 401)
 
 
-@pytest.fixture
-def feed_server():
+@contextmanager
+def _running_server():
     with _FeedServer(("127.0.0.1", 0), _FeedHandler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         yield server
         server.shutdown()
+
+
+@pytest.fixture
+def feed_server():
+    with _running_server() as server:
+        yield server
+
+
+@pytest.fixture
+def other_server():
+    with _running_server() as server:
+        yield server
 
 
 @pytest.fixture
@@ -576,6 +600,77 @@ def test_redirect_is_followed_without_reading_its_body(feed_server, loaded_feed)
     assert result["status"] == "success"
     assert feed.calendar is not previous
     assert feed_server.redirect_bytes_sent < REDIRECT_BODY_BYTES
+
+
+@pytest.mark.parametrize(
+    ("location", "followed"),
+    [
+        # urllib.parse reads the host after "@", urllib3 connects to the one before "\\".
+        ("http://localhost:{other}\\@127.0.0.1:{port}/good", None),
+        ("http://localhost:{other}\t/good", None),
+        ("http://x:y@127.0.0.1:{other}/good", None),
+        ("http://x:y@127.0.0.1:{port}/good", None),
+        ("ftp://127.0.0.1:{other}/good", None),
+        ("", None),
+        (None, None),
+        ("http://127.0.0.1:{other}/good", ("other", None)),
+        ("http://localhost:{port}/good", ("same", None)),
+        ("//127.0.0.1:{port}/needs-auth", ("same", BASIC_AUTH)),
+    ],
+    ids=[
+        "backslash", "control-character", "userinfo-other-port", "userinfo-same-origin",
+        "other-scheme", "empty", "missing", "other-port", "other-host", "same-origin",
+    ],
+)  # fmt: skip
+def test_redirect_sends_credentials_to_the_feed_origin_only(
+    feed_server, other_server, loaded_feed, location, followed
+):
+    service, feed = loaded_feed
+    previous = feed.calendar
+    feed_server.route = "/redirect"
+    if location is not None:
+        location = location.format(port=feed_server.server_port,
+                                   other=other_server.server_port)  # fmt: skip
+    feed_server.location = location
+    feed_server.seen.clear()
+
+    result = service.refresh_calendar()["results"][0]
+
+    assert feed_server.seen[0] == ("/feed", BASIC_AUTH)
+    requests_after = {"same": feed_server.seen[1:], "other": other_server.seen}
+    if followed is None:
+        assert result["status"] == "error"
+        assert "redirect" in result["error"]
+        assert requests_after == {"same": [], "other": []}
+        assert feed.calendar is previous
+    else:
+        server, authorization = followed
+        [(_, sent)] = requests_after.pop(server)
+        assert sent == authorization
+        assert list(requests_after.values()) == [[]]
+        assert result["status"] == "success"
+
+
+@pytest.mark.parametrize("schemes", [("https", "http"), ("http", "https")])
+def test_redirect_to_another_scheme_drops_credentials(monkeypatch, schemes):
+    first, second = schemes
+    sent = []
+
+    def send(session, request, **kwargs):
+        sent.append((request.url, request.headers.get("Authorization")))
+        response = _ok_response()
+        response.raw = io.BytesIO(GOOD_FEED)
+        if len(sent) == 1:
+            response.status_code = 302
+            response.headers["Location"] = f"{second}://example.com/b"
+        return response
+
+    monkeypatch.setattr("requests.Session.send", send)
+    FeedDownloader(f"{first}://user:pw@example.com/a").fetch(MAX_FEED_BYTES, 5)
+    assert sent == [
+        (f"{first}://example.com/a", BASIC_AUTH),
+        (f"{second}://example.com/b", None),
+    ]
 
 
 # ============================================================================

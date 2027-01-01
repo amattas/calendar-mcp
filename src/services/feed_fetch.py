@@ -7,12 +7,16 @@ to show to an MCP client (never the URL, which carries a secret token).
 """
 
 import logging
+import re
 import threading
 import time
-from urllib.parse import urljoin
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import unquote, urljoin
 
 import requests
-from requests.utils import get_auth_from_url
+from urllib3.exceptions import LocationParseError
+from urllib3.util import parse_url
 
 # At DEBUG, urllib3 prints each request's path and query, where a feed's token is;
 # log redaction does not mask tokens shorter than MIN_URL_TOKEN_LENGTH.
@@ -21,6 +25,10 @@ logging.getLogger("urllib3").setLevel(logging.INFO)
 DEFAULT_MAX_FEED_BYTES = 10 * 1024 * 1024
 DEFAULT_FETCH_TIMEOUT_SECONDS = 90
 MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+# A host in a Location: a DNS name, an IPv4 address or a bracketed IPv6 address.
+_REDIRECT_HOST = re.compile(r"[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\]")
 _CHUNK_BYTES = 64 * 1024
 
 
@@ -30,6 +38,66 @@ class FeedFetchError(Exception):
 
 class FeedTimeoutError(FeedFetchError):
     """The download did not finish in time."""
+
+
+@dataclass(frozen=True)
+class _Target:
+    """One request: where it goes, decided by a single parse of its URL.
+
+    urllib3's parser is used because urllib3 opens the connection. Parsers disagree
+    on odd URLs (``http://a\\@b/``), so a second one must never decide which host may
+    see the credentials: ``url`` is rebuilt from the parsed parts and holds no
+    userinfo.
+    """
+
+    url: str
+    origin: tuple[str, str, int]  # scheme, host, port
+    userinfo: str | None
+
+    @classmethod
+    def parse(cls, url: str) -> _Target:
+        """Raises the errors requests has for a URL it cannot use, without its text."""
+        try:
+            parts = parse_url(url)
+        except LocationParseError:
+            raise requests.exceptions.InvalidURL from None
+        if parts.scheme is None:
+            raise requests.exceptions.MissingSchema
+        if parts.scheme not in _DEFAULT_PORTS:
+            raise requests.exceptions.InvalidSchema
+        if not parts.host:
+            raise requests.exceptions.InvalidURL
+        port = _DEFAULT_PORTS[parts.scheme] if parts.port is None else parts.port
+        return cls(
+            url=parts._replace(auth=None, fragment=None).url,
+            origin=(parts.scheme, parts.host, port),
+            userinfo=parts.auth,
+        )
+
+    def credentials(self) -> tuple[str, str] | None:
+        username, colon, password = (self.userinfo or "").partition(":")
+        return (unquote(username), unquote(password)) if colon else None
+
+    def redirected(self, location: str) -> _Target:
+        """The target of a Location header sent in reply to this request."""
+        if not location:
+            raise FeedFetchError("redirect without a location")
+        if "\\" in location or not location.isprintable():
+            raise FeedFetchError("redirect to an invalid location")
+        try:
+            target = self.parse(urljoin(self.url, location))
+        except requests.RequestException, ValueError:
+            raise FeedFetchError("redirect to an invalid location") from None
+        if target.userinfo is not None or not _REDIRECT_HOST.fullmatch(
+            target.origin[1]
+        ):
+            raise FeedFetchError("redirect to an invalid location")
+        return target
+
+
+def _no_credentials(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    """An auth handler that adds nothing; without one, requests consults ~/.netrc."""
+    return request
 
 
 class _FeedSession(requests.Session):
@@ -42,8 +110,13 @@ class _FeedSession(requests.Session):
     def get_redirect_target(self, resp: requests.Response) -> str | None:
         return None
 
-    def redirect_target(self, resp: requests.Response) -> str | None:
-        return super().get_redirect_target(resp)
+
+def _location(response: requests.Response) -> str:
+    """The Location header; http.client decoded its UTF-8 bytes as latin-1."""
+    try:
+        return response.headers.get("Location", "").encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        raise FeedFetchError("redirect to an invalid location") from None
 
 
 class _Download(threading.Thread):
@@ -69,29 +142,26 @@ class _Download(threading.Thread):
             self.error = exc
 
     def _fetch(self) -> bytes:
-        url, auth = self._url, None
+        target = _Target.parse(self._url)
+        origin = target.origin
+        auth: Any = target.credentials()
         with _FeedSession() as session:
             for _ in range(MAX_REDIRECTS + 1):
                 with session.get(
-                    url,
+                    target.url,
                     auth=auth,
                     stream=True,
                     allow_redirects=False,
                     timeout=self._timeout,
                 ) as response:
-                    location = session.redirect_target(response)
-                    if location is None:
+                    if response.status_code not in _REDIRECT_STATUSES:
                         response.raise_for_status()
                         return self._read(response)
-                    # Closed unread. Credentials follow as requests forwards them:
-                    # to the same origin (or its https upgrade) only.
-                    target = urljoin(url, location)
-                    username, password = get_auth_from_url(url)
-                    if username or password:
-                        auth = (username, password)
-                    if session.should_strip_auth(url, target):  # type: ignore[no-untyped-call]
-                        auth = None
-                    url = target
+                    target = target.redirected(_location(response))  # closed unread
+                # Once the chain leaves the feed's scheme, host and port, no later
+                # request carries credentials, not even one that leads back.
+                if target.origin != origin:
+                    auth = _no_credentials
         raise FeedFetchError(f"more than {MAX_REDIRECTS} redirects")
 
     def _read(self, response: requests.Response) -> bytes:
