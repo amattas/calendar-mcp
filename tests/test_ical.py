@@ -1,13 +1,29 @@
 """Unit tests for iCalendar service"""
 
-from datetime import UTC, datetime
-from unittest.mock import MagicMock, Mock, patch
+import base64
+import gzip
+import io
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import MagicMock, patch
 
 import pytest
+import recurring_ical_events
 import requests
 from icalendar import Calendar, Event
 
+from src.services import expansion
 from src.services.ical import CalendarFeed, MultiCalendarService
+
+
+def _ok_response(*args, **kwargs):
+    """A 200 response with a readable (empty) body, as requests builds it."""
+    response = requests.Response()
+    response.status_code = 200
+    response.raw = io.BytesIO(b"")
+    return response
 
 
 class TestCalendarFeed:
@@ -151,18 +167,14 @@ class TestMultiCalendarService:
     # ========== CALENDAR FETCHING TESTS ==========
 
     @patch("icalendar.Calendar.from_ical")
-    @patch("requests.get")
+    @patch("requests.Session.send")
     def test_refresh_single_calendar_success(self, mock_get, mock_from_ical):
         """Test successful calendar refresh"""
         service = MultiCalendarService([])
         feed = CalendarFeed("https://example.com/test.ics", "Test")
         service.feeds[feed.id] = feed
 
-        # Mock response
-        mock_response = Mock()
-        mock_response.text = "mock calendar data"
-        mock_response.raise_for_status = Mock()
-        mock_get.return_value = mock_response
+        mock_get.side_effect = _ok_response
 
         # Mock calendar parsing
         mock_calendar = MagicMock()
@@ -175,7 +187,7 @@ class TestMultiCalendarService:
         assert feed.last_fetch is not None
         assert feed.error is None
 
-    @patch("requests.get")
+    @patch("requests.Session.send")
     def test_refresh_single_calendar_error(self, mock_get):
         """Test calendar refresh with error"""
         service = MultiCalendarService([])
@@ -186,10 +198,12 @@ class TestMultiCalendarService:
         result = service._refresh_single_calendar(feed)
 
         assert result["status"] == "error"
-        assert "Connection error" in result["error"]
+        # The exception type only: its text can carry the feed URL.
+        assert "RequestException" in result["error"]
+        assert "Connection error" not in result["error"]
 
     @patch("icalendar.Calendar.from_ical")
-    @patch("requests.get")
+    @patch("requests.Session.send")
     def test_refresh_all_calendars(self, mock_get, mock_from_ical):
         """Test refreshing all calendars"""
         service = MultiCalendarService([])
@@ -200,11 +214,7 @@ class TestMultiCalendarService:
         service.feeds[feed1.id] = feed1
         service.feeds[feed2.id] = feed2
 
-        # Mock responses
-        mock_response = Mock()
-        mock_response.text = "mock calendar data"
-        mock_response.raise_for_status = Mock()
-        mock_get.return_value = mock_response
+        mock_get.side_effect = _ok_response
 
         # Mock calendar parsing
         mock_calendar = MagicMock()
@@ -415,3 +425,328 @@ class TestMultiCalendarService:
         # Cleanup
         if service._refresh_timer:
             service._refresh_timer.cancel()
+
+
+# ============================================================================
+# Feed download limits (against a real loopback server: the limits depend on how
+# requests and urllib3 read a socket, which a mocked response would hide)
+# ============================================================================
+
+GOOD_FEED = (
+    b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:good\r\n"
+    b"DTSTART:20260101T100000Z\r\nSUMMARY:Good\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+)
+MAX_FEED_BYTES = 100_000
+REDIRECT_BODY_BYTES = 64 * 1024 * 1024
+BASIC_AUTH = "Basic " + base64.b64encode(b"user:pw").decode()
+
+
+class _FeedServer(ThreadingHTTPServer):
+    daemon_threads = True
+    route = "/good"
+    redirect_bytes_sent = 0
+
+
+class _FeedHandler(BaseHTTPRequestHandler):
+    """Each path is one server behavior; /feed is whatever the test selected."""
+
+    server: _FeedServer
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, body, status=200, **headers):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.server.route if self.path == "/feed" else self.path
+        try:
+            getattr(self, "serve_" + path.strip("/").replace("-", "_"))()
+        except OSError:
+            pass  # the client hung up, as it should
+
+    def serve_good(self):
+        self._send(GOOD_FEED)
+
+    def serve_plain(self):
+        self._send(b"X" * (MAX_FEED_BYTES + 1))
+
+    def serve_gzip(self):
+        body = gzip.compress(b"X" * (MAX_FEED_BYTES * 100))
+        assert len(body) < MAX_FEED_BYTES
+        self._send(body, Content_Encoding="gzip")
+
+    def serve_drip_body(self):
+        self.send_response(200)
+        self.end_headers()
+        for _ in range(100):
+            self.wfile.write(b"X")
+            time.sleep(0.1)
+
+    def serve_drip_headers(self):
+        self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+        for _ in range(100):
+            self.wfile.write(b"X")
+            time.sleep(0.1)
+
+    def serve_redirect_loop(self):
+        self._send(b"", 302, Location="/redirect-loop")
+
+    def serve_redirect_to_oversize(self):
+        self._send(b"", 302, Location="/plain")
+
+    def serve_redirect_with_body(self):
+        self.send_response(302)
+        self.send_header("Location", "/needs-auth")
+        self.send_header("Content-Length", str(REDIRECT_BODY_BYTES))
+        self.end_headers()
+        chunk = b"X" * 65536
+        while self.server.redirect_bytes_sent < REDIRECT_BODY_BYTES:
+            self.wfile.write(chunk)
+            self.server.redirect_bytes_sent += len(chunk)
+
+    def serve_needs_auth(self):
+        authorized = self.headers.get("Authorization") == BASIC_AUTH
+        self._send(GOOD_FEED if authorized else b"", 200 if authorized else 401)
+
+
+@pytest.fixture
+def feed_server():
+    with _FeedServer(("127.0.0.1", 0), _FeedHandler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield server
+        server.shutdown()
+
+
+@pytest.fixture
+def loaded_feed(monkeypatch, feed_server):
+    """A service whose one feed has loaded GOOD_FEED once, under small limits."""
+    monkeypatch.setenv("ICAL_MAX_FEED_BYTES", str(MAX_FEED_BYTES))
+    monkeypatch.setenv("ICAL_FETCH_TIMEOUT_SECONDS", "1")
+    url = f"http://user:pw@127.0.0.1:{feed_server.server_port}/feed"
+    service = MultiCalendarService([{"url": url, "name": "Work"}])
+    [feed] = service.feeds.values()
+    assert feed.calendar is not None
+    yield service, feed
+    service.stop()
+
+
+@pytest.mark.parametrize(
+    ("route", "reason"),
+    [
+        ("/plain", "ICAL_MAX_FEED_BYTES"),
+        ("/gzip", "ICAL_MAX_FEED_BYTES"),
+        ("/redirect-to-oversize", "ICAL_MAX_FEED_BYTES"),
+        ("/redirect-loop", "redirects"),
+        ("/drip-body", "timed out"),
+        ("/drip-headers", "timed out"),
+    ],
+)
+def test_hostile_feed_is_rejected_before_parsing(
+    feed_server, loaded_feed, route, reason
+):
+    service, feed = loaded_feed
+    previous = feed.calendar
+    feed_server.route = route
+
+    started = time.monotonic()
+    with patch("src.services.ical.Calendar.from_ical") as parse:
+        result = service.refresh_calendar()["results"][0]
+
+    assert result["status"] == "error"
+    assert reason in result["error"]
+    assert time.monotonic() - started < 5
+    parse.assert_not_called()
+    assert feed.calendar is previous
+
+
+def test_redirect_is_followed_without_reading_its_body(feed_server, loaded_feed):
+    service, feed = loaded_feed
+    previous = feed.calendar
+    feed_server.route = "/redirect-with-body"
+
+    result = service.refresh_calendar()["results"][0]
+
+    # Same-host redirect: the URL's credentials still apply, as requests does it.
+    assert result["status"] == "success"
+    assert feed.calendar is not previous
+    assert feed_server.redirect_bytes_sent < REDIRECT_BODY_BYTES
+
+
+# ============================================================================
+# Recurrence expansion limits
+# ============================================================================
+
+
+def _vevent(uid, start, *lines):
+    return "\r\n".join(
+        ["BEGIN:VEVENT", f"UID:{uid}", f"SUMMARY:{uid}", start, *lines, "END:VEVENT"]
+    )
+
+
+def _service_with(*vevents):
+    service = MultiCalendarService([])
+    service.stop()
+    feed = CalendarFeed("https://example.com/test.ics", "Test")
+    feed.calendar = Calendar.from_ical(
+        "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", *vevents, "END:VCALENDAR", ""])
+    )
+    service.feeds[feed.id] = feed
+    return service
+
+
+ONCE = _vevent("once", "DTSTART:20260103T100000Z")
+_0_TO_59 = ",".join(map(str, range(60)))
+
+
+@pytest.mark.parametrize(
+    ("rule", "start", "kept", "warning"),
+    [
+        ("FREQ=MINUTELY", "20260101T000000Z", 50, "first 50"),
+        ("FREQ=SECONDLY", "20000101T000000Z", 0, "omitted"),
+        ("FREQ=DAILY;INTERVAL=0;BYMONTH=2", "20260101T000000Z", 0, "omitted"),
+        ("FREQ=SECONDLY;BYSETPOS=5", "20260101T000000Z", 0, "omitted"),
+        (
+            f"FREQ=DAILY;BYHOUR=0,1,2;BYMINUTE={_0_TO_59};BYSECOND={_0_TO_59}",
+            "20260101T000000Z",
+            0,
+            "omitted",
+        ),
+    ],
+    ids=["minutely", "secondly-since-2000", "interval-0", "never-matches", "time-set"],
+)
+def test_hostile_rule_is_cut_short_and_reported(
+    monkeypatch, rule, start, kept, warning
+):
+    monkeypatch.setenv("ICAL_MAX_OCCURRENCES_PER_EVENT", "50")
+    hostile = _vevent("hostile", f"DTSTART:{start}", f"RRULE:{rule}")
+    service = _service_with(hostile, ONCE)
+
+    result = service.get_events_between_resource("2026-01-02", "2026-01-04")
+
+    summaries = [event["summary"] for event in result["events"]]
+    assert summaries.count("once") == 1  # the other events of the feed survive
+    assert summaries.count("hostile") == kept
+    assert result["truncated"] is True
+    assert "'Test'" in result["warnings"][0]
+    assert warning in result["warnings"][0]
+
+
+@pytest.mark.parametrize("limit", ["occurrences", "cpu-time"])
+def test_feed_wide_expansion_limits(monkeypatch, limit):
+    if limit == "occurrences":
+        monkeypatch.setenv("ICAL_MAX_OCCURRENCES_PER_FEED", "5")
+    else:
+        monkeypatch.setattr(expansion, "MAX_EXPANSION_CPU_SECONDS", 0)
+    daily = [
+        _vevent(f"d{i}", "DTSTART:20260101T100000Z", "RRULE:FREQ=DAILY")
+        for i in range(3)
+    ]
+    result = _service_with(*daily).get_events_between_resource(
+        "2026-01-01", "2026-01-04"
+    )
+    assert result["events_count"] == (5 if limit == "occurrences" else 0)
+    assert result["truncated"] is True
+
+
+def test_expansion_within_limits_matches_the_library():
+    """Guarded expansion changes nothing for ordinary rules, and adds no flag."""
+    service = _service_with(
+        ONCE,
+        _vevent(
+            "dst",
+            "DTSTART;TZID=America/New_York:20251020T090000",
+            "DTEND;TZID=America/New_York:20251020T093000",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20260131T000000",
+            "EXDATE;TZID=America/New_York:20260107T090000",
+        ),
+        _vevent("moved", "DTSTART:20260101T080000Z", "RRULE:FREQ=DAILY;COUNT=10"),
+        _vevent(
+            "moved",
+            "DTSTART:20260105T120000Z",
+            "RECURRENCE-ID:20260104T080000Z",
+        ),
+        _vevent("all-day", "DTSTART;VALUE=DATE:20200110", "RRULE:FREQ=YEARLY"),
+        _vevent("rdate", "DTSTART:20251201T080000Z", "RDATE:20260110T080000Z"),
+        _vevent(
+            "part-day",
+            "DTSTART:20260108T090000Z",
+            "RRULE:FREQ=MINUTELY;INTERVAL=20;BYHOUR=9,10;BYDAY=TH",
+        ),
+    )
+    [feed] = service.feeds.values()
+    start, end = datetime(2025, 12, 1, tzinfo=UTC), datetime(2026, 2, 1, tzinfo=UTC)
+    expected = sorted(
+        (str(e["SUMMARY"]), service._event_to_dict(e, feed)["start"])
+        for e in recurring_ical_events.of(feed.calendar).between(start, end)
+    )
+
+    result = service.get_events_between_resource("2025-12-01", "2026-02-01")
+
+    assert sorted((e["summary"], e["start"]) for e in result["events"]) == expected
+    assert {name for name, _ in expected} == {
+        "once", "dst", "moved", "all-day", "rdate", "part-day",
+    }  # fmt: skip
+    assert not {"truncated", "warnings"} & result.keys()
+
+
+@pytest.mark.parametrize(
+    ("call", "allowed"),
+    [
+        (lambda s: s.get_events_between_resource("2026-01-01", "2026-01-11"), True),
+        (lambda s: s.get_events_between_resource("2026-01-01", "2026-01-12"), False),
+        (lambda s: s.analyze_conflicts_for_mcp("10"), True),
+        (lambda s: s.analyze_conflicts_for_mcp("11"), False),
+    ],
+    ids=["between-at-limit", "between-over", "analyze-at-limit", "analyze-over"],
+)
+def test_query_range_limit(monkeypatch, call, allowed):
+    monkeypatch.setenv("ICAL_MAX_QUERY_DAYS", "10")
+    result = call(_service_with(ONCE))
+    assert ("error" not in result) is allowed
+    if not allowed:
+        assert "11 days" in result["error"]
+        assert "ICAL_MAX_QUERY_DAYS" in result["error"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda s: s.get_conflicts_resource(),
+        lambda s: s.analyze_conflicts_for_mcp("7", min_overlap_minutes="999"),
+    ],
+    ids=["simple", "analyze-all-filtered-out"],
+)
+def test_conflict_detection_is_bounded(monkeypatch, call):
+    monkeypatch.setattr(expansion, "MAX_CONFLICT_PAIRS", 10)
+    start = datetime.now(UTC) + timedelta(days=1)
+    overlapping = [
+        _vevent(
+            f"e{i}",
+            f"DTSTART:{start + timedelta(minutes=i):%Y%m%dT%H%M%SZ}",
+            "DURATION:PT1H",
+        )
+        for i in range(8)
+    ]
+    result = call(_service_with(*overlapping))
+    assert len(result["conflicts"]) <= 10
+    assert result["truncated"] is True
+    assert "10" in result["warnings"][0]
+
+
+def test_list_tool_ends_with_a_notice_when_truncated(monkeypatch):
+    """get_today_events returns a bare list, so the flag is its last item."""
+    monkeypatch.setenv("ICAL_MAX_OCCURRENCES_PER_EVENT", "5")
+    yesterday = datetime.now(UTC) - timedelta(days=1)
+    service = _service_with(
+        _vevent("m", f"DTSTART:{yesterday:%Y%m%dT%H%M%SZ}", "RRULE:FREQ=MINUTELY")
+    )
+    *events, notice = service.get_today_events_resource()
+    assert [event["summary"] for event in events] == ["m"] * 5
+    assert notice["truncated"] is True
+    assert "first 5" in notice["warnings"][0]

@@ -111,3 +111,29 @@ tarpit duration) is unchanged. Decisions, all final:
    63 characters) is refused; all of these exit 1 with a message.
 5. **HEALTHCHECK targets `localhost`**, still following `PORT`: Python tries
    127.0.0.1 and ::1, so it works for `HOST=::1` as well as all-interfaces binds.
+
+## 2026-12-31: Feed URL exposure and resource limits (2.1.2)
+
+Tool output exposes feed scheme and host only; per-feed decoded cap 10 MiB (env-overridable);
+query-time recurrence expansion bounded (values below); owner decisions. The cap and the choice to
+bound expansion in this release are the owner's; the other values are defaults chosen in
+implementation.
+
+1. **Tool output shows a feed's scheme and host only.** `feed_url`, `url` and `source_feed` keep
+   their names but hold `safe_url()`; errors are built from the HTTP status or the exception type,
+   never `str(e)` of a fetch. Cached results carry `CACHE_VERSION` in their key (now `v2`), so
+   results cached by an older release, with full URLs, are not served. urllib3 logs at INFO or
+   above even with `DEBUG=true`: its DEBUG lines print request paths, and tokens under 16
+   characters are not redacted there.
+2. **A feed is at most 10 MiB decoded** (`ICAL_MAX_FEED_BYTES`) and downloads within 90 s in total
+   (`ICAL_FETCH_TIMEOUT_SECONDS`), over at most 5 redirects. A refused feed is not parsed and keeps
+   its last good calendar. Two requests behaviors shape the code: even `allow_redirects=False`
+   reads a redirect's whole body (to fill `Response.next`), so redirects are resolved by our own
+   session class; and its timeout bounds one read, not the download, so the download runs in a
+   thread the caller stops waiting for (at most one per feed).
+3. **Query-time expansion is bounded**, per query: 366 days (`ICAL_MAX_QUERY_DAYS`, an error above
+   it), 2,000 occurrences per recurring event (`ICAL_MAX_OCCURRENCES_PER_EVENT`), 10,000 events per
+   feed (`ICAL_MAX_OCCURRENCES_PER_FEED`). Fixed: 500,000 steps per rule, 5 s CPU per feed, 1,440
+   times of day per rule, 10,000 overlapping pairs in conflict detection. What is cut is reported
+   with `truncated` and `warnings`, never dropped silently. Limits apply per feed so one feed cannot
+   use up another's share.

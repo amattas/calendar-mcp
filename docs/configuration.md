@@ -23,6 +23,32 @@ The Calendar MCP server is configured primarily via environment variables.
 - `REFRESH_INTERVAL` – Minutes between refreshes (default: `60`)
 - `DEBUG` – Enable debug logging (`true` / `false`, default: `false`)
 
+## Limits
+
+A feed is remote input, so its size and what it expands to are bounded. Each setting is a
+positive integer; anything else is ignored with a warning and the default applies.
+
+| Name                             | Default    | Limit                                                    |
+|----------------------------------|------------|----------------------------------------------------------|
+| `ICAL_MAX_FEED_BYTES`            | `10485760` | Size of one feed after decompression (10 MiB)            |
+| `ICAL_FETCH_TIMEOUT_SECONDS`     | `90`       | Total time to download one feed, redirects included      |
+| `ICAL_MAX_QUERY_DAYS`            | `366`      | Date range of one query                                  |
+| `ICAL_MAX_OCCURRENCES_PER_EVENT` | `2000`     | Occurrences returned for each recurring event, per query |
+| `ICAL_MAX_OCCURRENCES_PER_FEED`  | `10000`    | Events returned from each feed, per query                |
+
+**Feed downloads.** At most 5 redirects are followed. A feed that is too large, too slow or
+redirects too often is reported as an error and keeps its last good data; after a restart it has
+none until a refresh succeeds. Parsing needs far more memory than the feed's size (roughly 15 to 25
+times for ordinary events, up to about 80 times for a feed built to be expensive), so raise
+`ICAL_MAX_FEED_BYTES` together with the container's memory limit.
+
+**Queries.** A range over `ICAL_MAX_QUERY_DAYS` is an error. Any other limit returns what fits, with
+`"truncated": true` and `warnings` naming the limit (`get_today_events` returns a list, so there the
+last item is that notice). Two fixed limits also apply to each feed and query: a recurrence rule
+that needs more than 500,000 steps from its start to the end of the range is omitted (about a year
+of a per-minute rule), as are invalid rules that could never finish; and expansion stops after 5
+seconds of CPU time. Conflict detection checks at most 10,000 overlapping pairs.
+
 ## HTTP Mode
 
 Used by `src/server_remote.py` (run as `python -m src.server_remote`) for remote access:
