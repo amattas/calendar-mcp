@@ -14,6 +14,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from src.services import cache as cache_module
 from src.services.cache import (
     Cache,
     CacheConfig,
@@ -392,3 +393,14 @@ def test_pool_connect_errors_are_not_logged(caplog: pytest.LogCaptureFixture) ->
         r for r in pool_records if r.getMessage().startswith("error connecting")
     ]
     assert len([r for r in caplog.records if r.name == "src.services.cache"]) == 1
+
+
+def test_memory_backend_is_bounded(monkeypatch):
+    """Every distinct query is an entry; the oldest make room for new ones."""
+    monkeypatch.setattr(cache_module, "MAX_MEMORY_CACHE_CHARS", 10)
+    backend = MemoryBackend()
+    for key in ("a", "b", "a", "c"):  # "a" is written again, so "b" is the oldest
+        backend.set(key, "x" * 4, None)
+    backend.set("huge", "x" * 11, None)
+    kept = [key for key in ("a", "b", "c", "huge") if backend.get(key)]
+    assert kept == ["a", "c"]

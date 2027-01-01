@@ -168,6 +168,10 @@ class CacheBackend(Protocol):
     def close(self) -> None: ...
 
 
+# JSON text a MemoryBackend keeps, in characters. Every distinct query is an entry.
+MAX_MEMORY_CACHE_CHARS = 10_000_000
+
+
 class MemoryBackend:
     """Process-local backend for local development and tests."""
 
@@ -197,6 +201,12 @@ class MemoryBackend:
     def set(self, key: str, value: str, ttl: int | None) -> None:
         expires = None if ttl is None else self._clock() + ttl
         with self._lock:
+            self._data.pop(key, None)
+            if len(value) > MAX_MEMORY_CACHE_CHARS:
+                return
+            used = sum(len(text) for text, _ in self._data.values())
+            while used + len(value) > MAX_MEMORY_CACHE_CHARS:
+                used -= len(self._data.pop(next(iter(self._data)))[0])  # the oldest
             self._data[key] = (value, expires)
 
     def delete(self, key: str) -> bool:
