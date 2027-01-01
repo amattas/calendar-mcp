@@ -112,7 +112,7 @@ WEIGHTS: dict[tuple[str, str, str], Weight] = {
         }.items()
     },
 }
-COST_CALENDAR = 10
+COST_CALENDAR = 15
 COST_EVENT = 2
 COST_OBSERVANCE = 20  # a STANDARD or DAYLIGHT
 COST_ZONE_CHANGES = 10  # this many offset changes cost one unit

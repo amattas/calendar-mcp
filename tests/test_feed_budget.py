@@ -316,10 +316,7 @@ def test_weight_covers_the_memory_of_its_line(component, name, kind, lines):
         peak, cost = peak - base_peak, cost - base_cost
         if name == "TZNAME":
             return  # always written, so it is part of the base
-    allowed = cost * BYTES_PER_UNIT
-    if component == "VCALENDAR":
-        allowed += 2_000  # one per feed
-    assert peak <= allowed
+    assert peak <= cost * BYTES_PER_UNIT
 
 
 @pytest.fixture
