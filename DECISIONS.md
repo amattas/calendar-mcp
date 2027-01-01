@@ -152,7 +152,7 @@ implementation.
    an error above it), 2,000 occurrences per recurring event (`ICAL_MAX_OCCURRENCES_PER_EVENT`),
    10,000 events per feed (`ICAL_MAX_OCCURRENCES_PER_FEED`). Fixed: 500,000 steps per rule, 3 s CPU
    per feed, 1,440 times of day per rule, 10,000 overlapping pairs in conflict detection. One result
-   holds at most 1,000,000 bytes of events as JSON (`ICAL_MAX_RESULT_CHARS`), shared out so that
+   holds at most 300,000 bytes of events as JSON (`ICAL_MAX_RESULT_CHARS`), shared out so that
    one feed cannot crowd out the others. What is cut is reported with `truncated` and `warnings`,
    never dropped silently.
 
@@ -170,8 +170,10 @@ properties and rule values per feed and in total, and reject feeds over the cap.
    malformed date 1 KB). So **nothing is passed through**: the filter reads each value by a strict
    grammar and writes it again, and `WEIGHTS` in `feed_filter.py` is the closed list of what it can
    write, by component, property and kind of value. A line without a weight cannot be written. One
-   unit is at most 500 bytes at the peak of a load for every entry: `tests/test_feed_budget.py`
-   measures each. Rerun it with `TEST_MEMORY=1` when icalendar is upgraded.
+   unit is at most 500 bytes at the peak of a load for every entry, **provided that the libraries read
+   each line as the one value it was written as** (next section): `tests/test_feed_budget.py` measures
+   each, with ordinary values and with those at the edges of its grammar. Rerun it with
+   `TEST_MEMORY=1` when icalendar, dateutil or Python is upgraded.
 3. **The total counts every calendar that exists.** The cost is reserved before the parse. The service
    gives it back itself when a calendar is replaced, fails to load or is closed, after making sure
    that the old one is freed; before, a reference cycle in the library could hold both for many
@@ -186,15 +188,50 @@ properties and rule values per feed and in total, and reject feeds over the cap.
 6. **The in-memory cache holds at most 10 million characters**, oldest entries out first.
 7. **The result of a query has its own limit,** `ICAL_MAX_RESULT_CHARS`, enforced while events are
    collected: occurrences are built one at a time, counted as the JSON that is sent, and reading stops
-   at the first that does not fit. The default was 10,000,000 at first. FastMCP converts a result to
-   JSON and back twice and keeps it as text and as structured data, about 11 copies at the peak, so
-   its memory follows this limit. Dropping one of the two forms would change what clients receive.
+   at the first that does not fit. FastMCP converts a result to JSON and back twice and keeps it as
+   text and as structured data, about 11 copies at the peak, so its memory follows this limit.
+   Dropping one of the two forms would change what clients receive. The default is 300,000: the text
+   is JSON within JSON, up to twice as long, so three times the limit is sent, and the MCP client for
+   Python aborts an event of the stream at 1 MiB.
 8. **Each load is measured**, as a second line for a kind of value whose weight is wrong: the growth of
-   Python's count of allocated blocks and of the peak resident size, against twice what the cost
-   allows plus 1,000,000 blocks and 128 MiB. Both cover the whole process, hence the wide margins. A
-   feed over them is discarded and keeps its last good calendar.
+   Python's count of allocated blocks and of the peak resident size, against what the cost allows plus
+   300,000 blocks and 64 MiB. A feed over them is discarded and keeps its last good calendar. Both
+   cover the whole process, hence the margins: no query runs during a load, but responses are encoded.
+   This is no bound on memory. It sees one feed at a time, so several feeds can each use the margin,
+   and the peak resident size only grows, so what a feed takes below an earlier peak is not seen.
 9. **Lost on purpose by writing values again:** any `RANGE` other than `THISANDFUTURE` (RFC 5545
    dropped `THISANDPRIOR`), events without a usable `DTSTART` or `RECURRENCE-ID`, single invalid
    values. All are counted in the warnings. `RANGE=THISANDFUTURE` is a fixed text, so it is written and
    has its own weight. Every query tool reports the state of the feeds it read, also if one is not
    loaded.
+
+## 2027-01-01: Feeds must be read as they were written (2.1.2)
+
+The weights and the limits on time zones hold only if the libraries read each written line as the
+filter meant it. Four values broke that: dateutil, which gets each custom time zone as text from
+icalendar, splits lines at U+2028 and U+2029 too, so the name of a zone could add a rule that changes
+the offset every second (a query never ended); and icalendar makes a broken value, 600 to 1,900 bytes
+per unit, of an address with a line break and of an `UNTIL` with second 60. One such value also made
+queries fail for all feeds. Owner decision: fix them and fail closed.
+
+1. **What is parsed is compared with what was written** (`feed_check.py`), before the calendar replaces
+   the old one. The feed is refused if the library reports an error or a broken value anywhere, if the
+   number of any component or property is not the number written, or if a custom time zone that
+   dateutil built does not have exactly the observances written: offsets, dates and rules. This looks
+   for no known mistake, so the next one refuses a feed instead of costing memory or failing queries.
+   It reads private attributes of dateutil's zones; if they change, feeds with custom time zones are
+   refused and the tests fail. It takes at most 0.12 s for a feed that uses the whole limit, against
+   0.2 to 0.9 s for its parse. The parse itself is not bounded by it: for that the written lines have
+   to be right.
+2. **No written line is more than one line for `str.splitlines()`,** the widest definition in use. This
+   is checked where lines are written. In texts, U+2028 and U+2029 become ordinary line breaks, which
+   are escaped; the other separators are removed.
+3. **Names of time zones have an allow-list of character categories** instead of a list of forbidden
+   characters. It includes the localized names of Windows.
+4. **An address with a line break in it is left out, not repaired:** without the line break it would be
+   another address. Line breaks around it are removed.
+5. **Second 60 in `UNTIL` becomes 59,** as in every other time. Python has no leap seconds, and the
+   rule stays usable.
+6. **An event that fails in a query is left out on its own,** with a warning and `truncated`.
+7. **A property that may occur once is written once.** `RECURRENCE-ID;RANGE=THISANDFUTURE` was taken
+   for a property of its own, so an event could get two recurrence IDs, which hid its whole series.

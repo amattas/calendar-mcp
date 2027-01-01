@@ -1,0 +1,22 @@
+# Changelog
+
+Releases before 2.1.2 are described in their GitHub releases. `DECISIONS.md` has the reasons.
+
+## 2.1.2
+
+### Security
+
+- Tool results, names and logs no longer contain feed URLs, only their scheme and host.
+- Feeds are limited in size (`ICAL_MAX_FEED_BYTES`), events (`ICAL_MAX_FEED_EVENTS`) and cost in memory
+  (`ICAL_MAX_FEED_COST`, `ICAL_MAX_TOTAL_COST`). A refused feed keeps its last good data.
+- Recurrence rules and custom time zones that are expensive to expand are left out. Queries are limited
+  in range, occurrences, time and size.
+- Only values that are checked and written again reach the calendar libraries. A feed that they do not
+  read exactly as it was written is refused. This closes four gaps: line separators in the name of a
+  time zone, line breaks in addresses, second 60 in `UNTIL`, and repeated recurrence IDs.
+
+### Changed
+
+- `ICAL_MAX_RESULT_CHARS` defaults to 300,000, so that a full response stays below the 1 MiB at which
+  the MCP client for Python aborts. Ask for shorter ranges, or for one feed, if results are truncated.
+- An event that cannot be read is left out with a warning. The query returns all others.

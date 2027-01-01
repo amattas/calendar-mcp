@@ -38,7 +38,7 @@ positive integer; anything else is ignored with a warning and the default applie
 | `ICAL_MAX_QUERY_DAYS`            | `366`      | Date range of one query                                  |
 | `ICAL_MAX_OCCURRENCES_PER_EVENT` | `2000`     | Occurrences returned for each recurring event, per query |
 | `ICAL_MAX_OCCURRENCES_PER_FEED`  | `10000`    | Events returned from each feed, per query or search      |
-| `ICAL_MAX_RESULT_CHARS`          | `1000000`  | Size of the events in one result, as JSON in UTF-8 bytes |
+| `ICAL_MAX_RESULT_CHARS`          | `300000`   | Size of the events in one result, as JSON in UTF-8 bytes |
 
 **Feed downloads.** At most 5 redirects are followed. A feed that is too large, holds too many
 events, costs too much memory, is too slow or redirects too often is reported as an error and keeps its last good data;
@@ -89,17 +89,20 @@ has one line per load with the feed ID, its cost and the total. The error of a r
 which limit it exceeds and by how much. To admit it, raise that limit and the container's memory: at
 most 0.5 MB per 1,000 units.
 
-As a second line of defence, each load is measured. A feed that takes much more memory than its cost
-allows is discarded, keeps its last good data and reports `used more memory than its cost ... allows`.
-That points to an error in the weights, not to a limit to raise: please report it.
+As a second line of defence, each load is measured, and what was parsed is compared with what was
+written for the parser: a value that the calendar library could not read, a line too many, or a custom
+time zone with other rules than were accepted refuses the feed. A refused feed keeps its last good
+data and reports `used more memory than its cost ... allows` or `was not read as it was written`. Both
+point to an error in this server, not to a limit to raise: please report it. They are known only after
+the parse, so they keep a bad feed from staying, not its parse from taking memory.
 
 Measured on macOS at the default limits, with feeds of many shapes that use the whole budget, refused
-hostile feeds included: loads and refreshes peak at 360 MB resident. A response takes several times
-`ICAL_MAX_RESULT_CHARS` while it is encoded: with queries the peak was 470 MB, and 510 MB with 40 of
-them at once. On Linux, in the image of this repository with 1 GiB and a quarter of a CPU, three
-ordinary feeds of 401,000 together peaked at 330 MB for the loads, 375 MB with refreshes and queries
-and 410 MB with 20 searches at once during a refresh. That was measured with slightly lower weights
-than these; the hostile shapes were not repeated there.
+hostile feeds included: loads and refreshes peak at 360 MB resident, and with queries at 460 MB. A
+response takes several times `ICAL_MAX_RESULT_CHARS` while it is encoded. On Linux, in the image of
+this repository with 1 GiB and a quarter of a CPU, three ordinary feeds of 401,000 together peaked at
+330 MB for the loads, 375 MB with refreshes and queries and 410 MB with 20 searches at once during a
+refresh. That was measured with slightly lower weights than these; the hostile shapes were not repeated
+there.
 
 **Credentials.** `https://user:password@host/...` sends Basic credentials to that scheme, host and
 port only. A redirect to any other, including from `http` to `https` on the same host, is followed
@@ -114,6 +117,12 @@ feed, and each value is checked and written again before the calendar library se
   to its date.
 - A value that is not valid is left out, and the event stays. An event whose `DTSTART` or
   `RECURRENCE-ID` is missing or not valid is left out as a whole.
+- An address of an attendee or organizer with a line break in it is not valid. Line breaks around it
+  are removed.
+- Second 60 is read as 59, also in the `UNTIL` of a rule.
+- The name of a time zone has at most 255 letters, digits, spaces, punctuation marks and symbols, of
+  any script, but no quotation mark or `^`. A custom time zone with another name is ignored, and a
+  date and time that refers to it is not valid.
 - `DURATION` is at most 100 years, `SEQUENCE` has at most 9 digits.
 - `RECURRENCE-ID;RANGE=THISANDFUTURE` changes the occurrence it names and all that follow. With any
   other `RANGE`, such as the deprecated `THISANDPRIOR`, only the one it names is changed, and the
@@ -152,11 +161,16 @@ query: a recurrence rule that needs more than 500,000 steps from its start to th
 reading events stops after 3 seconds of CPU time. Single events are read before recurring ones, so
 that limit cuts recurring events first. Conflict detection checks at most 10,000 overlapping pairs.
 
-`ICAL_MAX_RESULT_CHARS` holds about 1,400 of the events described above. Each feed has an equal share
+`ICAL_MAX_RESULT_CHARS` holds about 420 of the events described above. Each feed has an equal share
 of it, and what small feeds leave goes to larger ones. Reading a feed stops at the first event that
 does not fit in its share: ask for a shorter range, or for one feed. The conflict tools see only the
 events that fit. The response itself is two to three times as large, because MCP sends the result as
-text and as structured data.
+text and as structured data: at most about 900 KB with the default. The MCP client for Python gives up
+on a response over 1 MiB (`Server-sent event exceeded the 1048576 byte limit`), so raise the limit only
+for clients that accept more.
+
+An event that cannot be expanded or shown is left out and counted in the warnings; all others are
+returned.
 
 ## HTTP Mode
 
