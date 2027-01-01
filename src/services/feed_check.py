@@ -59,8 +59,13 @@ def find_problem(calendar: Calendar, filtered: FilteredFeed) -> str | None:
         zone: Any = tzp.timezone(tzid)
         if getattr(zone, "key", None) is not None:
             continue  # the system knows this name, so its own definition is used
-        built = getattr(zone, "_comps", None)
-        if built is None or not any(_is_built_as(built, each) for each in candidates):
+        try:
+            same = any(_is_built_as(zone._comps, each) for each in candidates)
+        except AttributeError:
+            return (
+                "this version of python-dateutil does not let its time zones be checked"
+            )
+        if not same:
             return "a time zone has other rules"
     return None
 

@@ -16,6 +16,7 @@ import weakref
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -762,6 +763,39 @@ def test_feed_that_is_not_read_as_written_is_refused(
     found = service.get_events_between_resource("2026-01-02", "2026-01-03")
     assert found["events_count"] == 1
     assert "the last refresh failed" in found["warnings"][0]
+
+
+@pytest.mark.parametrize(
+    "zone",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(_comps=[SimpleNamespace(rrule=None)]),
+        SimpleNamespace(
+            _comps=[
+                SimpleNamespace(
+                    isdst=False,
+                    tzoffsetfrom=timedelta(hours=1),
+                    tzoffsetto=timedelta(0),
+                    rrule=SimpleNamespace(_exrule=[], _exdate=[], _rrule=[]),
+                )
+            ]
+        ),
+    ],
+    ids=["no-observances", "no-offsets", "no-dates"],
+)
+def test_zone_that_cannot_be_checked_refuses_the_feed(monkeypatch, budget, zone):
+    """The check reads private attributes of dateutil, which another version may not
+    have. The reason names the cause, which is not the feed."""
+    monkeypatch.setattr(feed_check, "tzp", SimpleNamespace(timezone=lambda _: zone))
+    body = _calendar(*_ZONE.format("Zone", "").splitlines(), _vevent("a", START))
+    with patch("src.services.ical.FeedDownloader.fetch", return_value=body):
+        service = MultiCalendarService([{"url": "https://h.example/secret"}])
+    service.stop()
+    [feed] = service.feeds.values()
+    assert feed.calendar is None
+    assert budget.held == 0
+    found = service.get_events_between_resource("2026-01-02", "2026-01-03")
+    assert "this version of python-dateutil" in found["warnings"][0]
 
 
 def test_line_that_breaks_is_never_written(monkeypatch):
