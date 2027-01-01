@@ -37,7 +37,7 @@ class TestCalendarFeed:
     def test_init_with_name(self):
         """Test feed initialization with explicit name"""
         feed = CalendarFeed(
-            url="https://example.com/calendar.ics", name="Work Calendar"
+            url=" https://example.com/calendar.ics\n", name="Work Calendar"
         )
         assert feed.url == "https://example.com/calendar.ics"
         assert feed.name == "Work Calendar"

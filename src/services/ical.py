@@ -43,6 +43,7 @@ class CalendarFeed:
     """Represents a named calendar feed"""
 
     def __init__(self, url: str, name: str | None = None):
+        url = url.strip()
         # The URL carries a secret token: redact it from every log record from now
         # on (defence in depth; this module logs only safe_url(url)).
         register_secrets(*url_secrets(url))
