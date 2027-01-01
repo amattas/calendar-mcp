@@ -749,12 +749,12 @@ def _hostile(*lines, start=_HOSTILE_START):
     return [_vevent("hostile", start, *lines)]
 
 
-def _zone(rule, start="19700101T000000"):
+def _zone(rule, start="19700101T000000", tzid=None):
     """A two-part time zone and 30 events in it.
 
-    Its ID is new each time: icalendar caches custom zones for the whole process.
+    Its ID is new each time by default.
     """
-    tzid = f"Hostile-{next(_zone_ids)}"
+    tzid = tzid or f"Hostile-{next(_zone_ids)}"
     parts = [
         line
         for part, offsets in (("STANDARD", (2, 1)), ("DAYLIGHT", (1, 2)))
@@ -769,6 +769,19 @@ def _zone(rule, start="19700101T000000"):
         *(_vevent(f"z{i}", f"DTSTART;TZID={tzid}:20260102T10{i:02}00")
           for i in range(30)),
     ]  # fmt: skip
+
+
+def test_zones_of_one_name_belong_to_their_own_feed():
+    """icalendar keeps the first custom zone of a name for the whole process."""
+    hours = []
+    for offset in ("+0300", "+0500"):
+        zone = _zone("FREQ=YEARLY", tzid="Shared")
+        body = _calendar(*zone).replace(b"+0100", offset.encode())
+        body = body.replace(b"+0200", offset.encode())
+        feed = CalendarFeed("https://example.com/x")
+        start = feed.load(body, 50_000).walk("VEVENT")[0]["DTSTART"].dt
+        hours.append(start.utcoffset().total_seconds() / 3600)
+    assert hours == [3, 5]
 
 
 @pytest.mark.parametrize(

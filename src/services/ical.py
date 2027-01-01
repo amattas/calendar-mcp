@@ -8,6 +8,7 @@ from threading import Lock, Timer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import icalendar
 import requests
 from dateutil import parser as date_parser
 from dateutil.tz import UTC
@@ -38,6 +39,9 @@ logger = logging.getLogger(__name__)
 # next release: v1 results held full feed URLs, with their tokens.
 CACHE_VERSION = "v2"
 
+# icalendar keeps the custom time zones of the feed being parsed in one place.
+_PARSE_LOCK = Lock()
+
 
 class CalendarFeed:
     """Represents a named calendar feed"""
@@ -65,7 +69,11 @@ class CalendarFeed:
     def load(self, body: bytes, max_events: int) -> Calendar:
         """Replace the calendar with a downloaded one; keep the old one on an error."""
         filtered = filter_feed(body, max_events)
-        calendar = Calendar.from_ical(filtered.text)
+        with _PARSE_LOCK:
+            # Forgets the time zones of earlier feeds: icalendar would use the first
+            # zone it ever saw for every feed that has one of the same name.
+            icalendar.use_zoneinfo()  # type: ignore[no-untyped-call]
+            calendar = Calendar.from_ical(filtered.text)
         self.calendar, self.load_warnings = calendar, filtered.warnings
         return calendar
 
