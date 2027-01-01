@@ -25,7 +25,7 @@ Refer to:
 
 Feed URLs hold a secret token, so tools return only their scheme and host (`feed_url`, `url`,
 `source_feed`); filter by feed name or ID. Errors give the HTTP status or the kind of failure, never
-the URL. A result cut by a limit, or from a feed with a refused recurrence rule, carries `truncated`
-and `warnings`, see [Limits](configuration.md#limits).
+the URL. A result that is cut by a limit, or that reads a feed which did not load, did not refresh or
+had something left out, carries `truncated` and `warnings`, see [Limits](configuration.md#limits).
 
 For detailed design notes intended for AI agents and contributors, see `AGENTS.md` in the repository root.

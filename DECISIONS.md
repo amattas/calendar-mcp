@@ -139,7 +139,9 @@ implementation.
    behaviors shape the code: even `allow_redirects=False` reads a redirect's whole body (to fill
    `Response.next`), so redirects are resolved by our own session class; and its timeout bounds one
    read, not the download, so the download runs in a thread the caller stops waiting for (at most
-   one per feed).
+   one per feed). At the deadline the caller also shuts the connection down, which ends the thread and
+   frees what it read. Only while the headers arrive can it not: such a thread lasts as long as its
+   server sends, and holds 6.4 MiB at most (100 lines of 64 KiB, the limits of `http.client`).
 5. **Feeds are reduced to an allow-list before a library reads them** (`feed_filter.py`): known
    components and properties, bounded counts and lengths, and only recurrence rules that are cheap by
    construction. Checks during expansion cannot be the guarantee, because a rule that produces
@@ -163,13 +165,19 @@ properties and rule values per feed and in total, and reject feeds over the cap.
    (`ICAL_MAX_TOTAL_COST`), for a container of 1 GiB. The byte and event caps stay.
 2. **The filter counts the cost in its one pass, from what it emits,** so a feed is refused before it
    is parsed. A refused feed keeps its last good calendar and its error names the limit and the
-   excess. Weights are measured and rounded up so that 1 unit is at most 0.5 KB in the worst feed of
-   each kind: under-counting is the failure that matters. `tests/test_feed_budget.py` checks this, so
-   rerun it with `TEST_MEMORY=1` when icalendar is upgraded.
-3. **The total counts calendar objects, not feeds.** The cost is reserved before the parse and given
-   back when the object is freed, so the old copy during a refresh and a copy held by a query count
-   too. **What loads can also refresh:** a feed is accepted only if the loaded calendars plus a second
-   copy of the largest stay within the total. Refreshes run one at a time, so one copy is enough.
+   excess. Under-counting is the failure that matters, and it cannot be excluded by guessing what a
+   library makes of text that is passed through (`VALUE=RECUR` on a date took 25 KB per unit, a
+   malformed date 1 KB). So **nothing is passed through**: the filter reads each value by a strict
+   grammar and writes it again, and `WEIGHTS` in `feed_filter.py` is the closed list of what it can
+   write, by component, property and kind of value. A line without a weight cannot be written. One
+   unit is at most 500 bytes at the peak of a load for every entry: `tests/test_feed_budget.py`
+   measures each. Rerun it with `TEST_MEMORY=1` when icalendar is upgraded.
+3. **The total counts every calendar that exists.** The cost is reserved before the parse. The service
+   gives it back itself when a calendar is replaced, fails to load or is closed, after making sure
+   that the old one is freed; before, a reference cycle in the library could hold both for many
+   refreshes. **Every loaded feed has room to refresh:** a feed is accepted only if the loaded
+   calendars plus a second copy of the largest stay within the total. Refreshes run one at a time and
+   exclude queries, so one copy is enough.
 4. **A replaced service is closed**, not only stopped: its calendars are freed before the next service
    loads, and a refresh still in progress loads nothing.
 5. **Each parse starts with an empty time zone cache.** icalendar keeps custom time zones by name for
@@ -181,3 +189,11 @@ properties and rule values per feed and in total, and reject feeds over the cap.
    at the first that does not fit. The default was 10,000,000 at first. FastMCP converts a result to
    JSON and back twice and keeps it as text and as structured data, about 11 copies at the peak, so
    its memory follows this limit. Dropping one of the two forms would change what clients receive.
+8. **Each load is measured**, as a second line for a kind of value whose weight is wrong: the growth of
+   Python's count of allocated blocks and of the peak resident size, against twice what the cost
+   allows plus 1,000,000 blocks and 128 MiB. Both cover the whole process, hence the wide margins. A
+   feed over them is discarded and keeps its last good calendar.
+9. **Lost on purpose by writing values again:** `RANGE=THISANDFUTURE` (common
+   calendars split the series instead), events without a usable `DTSTART` or `RECURRENCE-ID`, single invalid values.
+   All are counted in the warnings. Every query tool reports the state of the feeds it read, also if
+   one is not loaded.
