@@ -9,39 +9,39 @@ description = "MCP server for iCalendar feed management and event queries"
 requires-python = ">=3.14"
 dependencies = [
     # Core MCP and FastMCP framework
-    "fastmcp>=4.2.7", # host_origin_protection (keyless Host/Origin guard); see DECISIONS.md
+    "fastmcp>=4.2.11", # host_origin_protection (keyless Host/Origin guard); see DECISIONS.md
     # Web framework
-    "fastapi>=0.162.0",
-    "uvicorn>=0.54.0",
-    "starlette>=1.10.0",
-    "pydantic>=2.14.1",
+    "fastapi>=0.168.5",
+    "uvicorn>=0.58.0",
+    "starlette>=1.11.2",
+    "pydantic>=2.14.4",
     # Calendar management
-    "icalendar>=7.3.0",
-    "recurring-ical-events>=3.8.2",
+    "icalendar>=7.3.3",
+    "recurring-ical-events>=3.10.3",
     # HTTP and networking (floors carry security fixes)
-    "urllib3>=2.8.0",
+    "urllib3>=2.8.1",
     "requests>=2.34.2", # CVE in extract_zipped_paths
     # Utilities
-    "python-dateutil>=2.8.0,<5", # feed_check.py reads private attributes, checked up to 4.0.0
+    "python-dateutil>=4.0.0,<5", # feed_check.py reads private attributes, checked up to 4.0.0
     "python-dotenv>=1.2.4",
     # Cache: PostgreSQL (sync psycopg 3 + connection pool; binary wheel ships libpq)
-    "psycopg[binary,pool]==3.3.9",
+    "psycopg[binary,pool]==3.3.11",
     # Production event loop and HTTP parser (uvicorn --loop uvloop --http httptools)
-    "uvloop>=0.23.0",
+    "uvloop>=0.24.0",
     "httptools>=0.9.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest==9.1.1",
+    "pytest==9.2.0",
     "pytest-cov==7.1.0",
-    "ruff==0.17.2",
-    "mypy==2.4.0",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "bandit==1.9.4",
-    "types-requests==2.33.0.20261006",
-    "types-python-dateutil==2.9.0.20261021",
+    "types-requests==2.33.0.20261030",
+    "types-python-dateutil==2.9.0.20261223",
     # tests/docs exercise scripts/publish_versioned_docs.py, which reads mkdocs YAML
-    "pyyaml==6.0.3",
+    "pyyaml==6.0.5",
 ]
 
 # The import package is `src` (the image runs `python -m src.server_remote`).
