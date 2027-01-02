@@ -1,0 +1,996 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="MCP server for iCalendar feed management and event queries">
+      
+      
+      
+        <link rel="canonical" href="https://amattas.github.io/calendar-mcp/2.1/configuration/">
+      
+      
+      
+        <link rel="prev" href="../getting-started/">
+      
+      
+        <link rel="next" href="../tools/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="zensical-0.0.72">
+    
+    
+      
+        <title>Configuration - Calendar MCP</title>
+      
+    
+    
+      
+        
+      
+      <link rel="stylesheet" href="../assets/stylesheets/modern/main.4ab2de0c.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,500,500i,700,700i%7CJetBrains+Mono:400,400i,700,700i&amp;display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_scope.pathname.endsWith("/")||(__md_scope=new URL(__md_scope.pathname+"/",location)),__md_hash=e=>[...e].reduce(((e,t)=>(e<<5)-e+t.charCodeAt(0)),0),__md_get=(e,t=localStorage,_=__md_scope)=>JSON.parse(t.getItem(_.pathname+"."+e)),__md_set=(e,t,_=localStorage,a=__md_scope)=>{try{_.setItem(a.pathname+"."+e,JSON.stringify(t))}catch(e){}},document.documentElement.setAttribute("data-platform",navigator.platform)</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer" aria-hidden="true"></label>
+    <div data-md-component="skip">
+      <a href="#__skip" class="md-skip">
+        Skip to content
+      </a>
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="./.." title="Calendar MCP" class="md-header__button md-logo" aria-label="Calendar MCP" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-menu" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+      <span class="md-visually-hidden">Navigation</span>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Calendar MCP
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Configuration
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="md-visually-hidden">Search</span>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog" aria-label="Search">
+  <button type="button" class="md-search__button">
+    Search
+  </button>
+</div>
+      
+    
+    <div class="md-header__source">
+      
+        <a href="https://github.com/amattas/calendar-mcp" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    amattas/calendar-mcp
+  </div>
+</a>
+      
+    </div>
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="./.." title="Calendar MCP" class="md-nav__button md-logo" aria-label="Calendar MCP" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-book-open" viewBox="0 0 24 24"><path d="M12 5v16M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z"/></svg>
+
+    </a>
+    Calendar MCP
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/amattas/calendar-mcp" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2026 Fonticons, Inc.--><path fill="currentColor" d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    amattas/calendar-mcp
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="./.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Home
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../getting-started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Getting Started
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="././" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Configuration
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#core-settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Core Settings
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Limits
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#http-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        HTTP Mode
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cache-optional" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Cache (Optional)
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Cache (Optional)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cache-ttls" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Cache TTLs
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  MCP Tools
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  API Reference
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  
+                    
+                    
+                    
+                      
+                    
+                    
+                      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+                      <div class="md-sidebar-button__wrapper">
+                        <label class="md-sidebar-button" for="__toc"></label>
+                      </div>
+                    
+                  
+                  <div class="md-sidebar__inner">
+                    
+
+
+<nav class="md-nav md-nav--secondary" aria-label="On this page">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      On this page
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#core-settings" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Core Settings
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Limits
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#http-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        HTTP Mode
+      </span>
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cache-optional" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Cache (Optional)
+      </span>
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Cache (Optional)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#cache-ttls" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Cache TTLs
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                <a id="__skip" tabindex="-1"></a>
+                
+                  
+
+  
+  
+
+
+<h1 id="configuration">Configuration<a class="headerlink" href="#configuration" title="Permanent link">&para;</a></h1>
+<p>The Calendar MCP server is configured primarily via environment variables.</p>
+<h2 id="core-settings">Core Settings<a class="headerlink" href="#core-settings" title="Permanent link">&para;</a></h2>
+<ul>
+<li><code>ICAL_FEED_CONFIGS</code> (required) – JSON array of calendar feeds:</li>
+</ul>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="p">[</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">  </span><span class="p">{</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">    </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Work"</span><span class="p">,</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="w">    </span><span class="nt">"url"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://calendar.google.com/calendar/ical/YOUR_ID/basic.ics"</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">  </span><span class="p">},</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">  </span><span class="p">{</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">    </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Personal"</span><span class="p">,</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">    </span><span class="nt">"url"</span><span class="p">:</span><span class="w"> </span><span class="s2">"https://outlook.office365.com/owa/calendar/YOUR_ID/calendar.ics"</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="w">  </span><span class="p">}</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">]</span>
+</span></code></pre></div>
+<ul>
+<li><code>TIMEZONE</code> – IANA timezone name (default: <code>UTC</code>)</li>
+<li><code>REFRESH_INTERVAL</code> – Minutes between refreshes (default: <code>60</code>)</li>
+<li><code>DEBUG</code> – Enable debug logging (<code>true</code> / <code>false</code>, default: <code>false</code>)</li>
+</ul>
+<h2 id="limits">Limits<a class="headerlink" href="#limits" title="Permanent link">&para;</a></h2>
+<p>A feed is remote input, so its size and what it expands to are bounded. Each setting is a
+positive integer; anything else is ignored with a warning and the default applies.</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Default</th>
+<th>Limit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ICAL_MAX_FEED_BYTES</code></td>
+<td><code>10485760</code></td>
+<td>Size of one feed after decompression (10 MiB)</td>
+</tr>
+<tr>
+<td><code>ICAL_MAX_FEED_EVENTS</code></td>
+<td><code>50000</code></td>
+<td>Events in one feed</td>
+</tr>
+<tr>
+<td><code>ICAL_MAX_FEED_COST</code></td>
+<td><code>250000</code></td>
+<td>Cost of one feed, see Memory below</td>
+</tr>
+<tr>
+<td><code>ICAL_MAX_TOTAL_COST</code></td>
+<td><code>600000</code></td>
+<td>Cost of all loaded calendars together, see Memory below</td>
+</tr>
+<tr>
+<td><code>ICAL_FETCH_TIMEOUT_SECONDS</code></td>
+<td><code>90</code></td>
+<td>Total time to download one feed, redirects included</td>
+</tr>
+<tr>
+<td><code>ICAL_MAX_QUERY_DAYS</code></td>
+<td><code>366</code></td>
+<td>Date range of one query</td>
+</tr>
+<tr>
+<td><code>ICAL_MAX_OCCURRENCES_PER_EVENT</code></td>
+<td><code>2000</code></td>
+<td>Occurrences returned for each recurring event, per query</td>
+</tr>
+<tr>
+<td><code>ICAL_MAX_OCCURRENCES_PER_FEED</code></td>
+<td><code>10000</code></td>
+<td>Events returned from each feed, per query or search</td>
+</tr>
+<tr>
+<td><code>ICAL_MAX_RESULT_CHARS</code></td>
+<td><code>300000</code></td>
+<td>Size of the events in one result, in bytes of JSON with all but ASCII escaped</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Feed downloads.</strong> At most 5 redirects are followed. A feed that is too large, holds too many
+events, costs too much memory, is too slow or redirects too often is reported as an error and keeps its last good data;
+after a restart it has none until a refresh succeeds.</p>
+<p><strong>Memory.</strong> What a feed takes in memory depends on what it holds, not on its size, so each feed has a
+cost. It is counted before the feed is parsed, from the lines that will be parsed, all of which the
+server writes itself (see Feed content below). Each kind of line has a measured weight, such that 1
+unit stands for at most 500 bytes at the peak of a load. On top of that come the downloaded text and a
+few times the longest line in it.</p>
+<table>
+<thead>
+<tr>
+<th>Item</th>
+<th>Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Calendar</td>
+<td>15</td>
+</tr>
+<tr>
+<td>Event</td>
+<td>2</td>
+</tr>
+<tr>
+<td>Property, each <code>ATTENDEE</code> too</td>
+<td>1, <code>SEQUENCE</code> 2</td>
+</tr>
+<tr>
+<td><code>DTSTART</code>, <code>DTEND</code>, <code>RECURRENCE-ID</code>, and each line of <code>RDATE</code> or <code>EXDATE</code></td>
+<td>2, with a time zone 3</td>
+</tr>
+<tr>
+<td>Each value of <code>RDATE</code> or <code>EXDATE</code></td>
+<td>1, a date or a period 2</td>
+</tr>
+<tr>
+<td>Each value of <code>CATEGORIES</code></td>
+<td>1</td>
+</tr>
+<tr>
+<td>Part of a recurrence rule, and each further value such as <code>TU</code> in <code>BYDAY=MO,TU</code></td>
+<td>2</td>
+</tr>
+<tr>
+<td><code>STANDARD</code> or <code>DAYLIGHT</code> of a custom time zone</td>
+<td>25, with a rule 29 and its parts, and 2 per <code>RDATE</code> value</td>
+</tr>
+<tr>
+<td>Changes of offset that the rules of a custom time zone make</td>
+<td>1 per 10</td>
+</tr>
+<tr>
+<td>Text, these lines included</td>
+<td>1 per 100 bytes in memory</td>
+</tr>
+</tbody>
+</table>
+<p>Text takes 1 byte per character, but 2 or 4 in all of the feed once it holds one character outside
+Latin-1 or one emoji. As an example, an event with 10 properties, two attendees and a description of
+200 characters costs about 26, or 44 in a feed with emoji.</p>
+<p><code>ICAL_MAX_TOTAL_COST</code> covers every calendar in the process. A refresh holds the old and the new
+calendar of a feed, and feeds are refreshed one at a time. So a feed is accepted only if the sum of all
+loaded feeds plus the largest one once more stays within the limit. Every loaded feed then has room to
+refresh, unless it has grown. The old calendar is freed, and its cost given back, as soon as the new
+one replaces it. Feeds load in the order of the configuration: put the important ones first. A feed
+that grows is checked again at each refresh, and keeps its old data if it no longer fits. The defaults admit:</p>
+<table>
+<thead>
+<tr>
+<th>Feeds of equal size</th>
+<th>Cost of each</th>
+<th>Events as above, each feed</th>
+<th>Together</th>
+<th>With emoji, together</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>250,000</td>
+<td>9,600</td>
+<td>9,600</td>
+<td>5,700</td>
+</tr>
+<tr>
+<td>2</td>
+<td>200,000</td>
+<td>7,700</td>
+<td>15,400</td>
+<td>9,100</td>
+</tr>
+<tr>
+<td>5</td>
+<td>100,000</td>
+<td>3,850</td>
+<td>19,200</td>
+<td>11,400</td>
+</tr>
+<tr>
+<td>10</td>
+<td>54,500</td>
+<td>2,100</td>
+<td>21,000</td>
+<td>12,400</td>
+</tr>
+</tbody>
+</table>
+<p>One feed of 250,000 leaves 100,000 for all others. With a higher <code>ICAL_MAX_FEED_COST</code>, set the total to
+at least twice that value.</p>
+<p><code>get_calendar_feeds</code> returns the <code>cost</code> and <code>error</code> of each feed, the total and both limits. The log
+has one line per load with the feed ID, its cost and the total. The error of a refused feed says
+which limit it exceeds and by how much. To admit it, raise that limit and the container's memory: at
+most 0.5 MB per 1,000 units.</p>
+<p>As a second line of defence, each load is measured, and what was parsed is compared with what was
+written for the parser: a value that the calendar library could not read, a line too many, or a custom
+time zone with other rules than were accepted refuses the feed. A refused feed keeps its last good
+data and reports <code>used more memory than its cost ... allows</code> or <code>was not read as it was written</code>. Both
+point to an error in this server, not to a limit to raise: please report it. They are known only after
+the parse, so they keep a bad feed from staying, not its parse from taking memory.</p>
+<p>Measured on macOS at the default limits, with feeds of many shapes that use the whole budget, refused
+hostile feeds included: loads and refreshes peak at 360 MB resident, and with queries at 460 MB. A
+response takes several times <code>ICAL_MAX_RESULT_CHARS</code> while it is encoded. On Linux, in the image of
+this repository with 1 GiB and a quarter of a CPU, three ordinary feeds of 401,000 together peaked at
+330 MB for the loads, 375 MB with refreshes and queries and 410 MB with 20 searches at once during a
+refresh. That was measured with slightly lower weights than these; the hostile shapes were not repeated
+there.</p>
+<p><strong>The image sets <code>MALLOC_ARENA_MAX=2</code>; keep it if you build your own.</strong> Without it, resident memory
+grows when large calendars change at every refresh, because glibc keeps freed memory apart for each
+thread. In the same container, three feeds of about 365,000 together, with new content at each refresh
+and 40 queries beside each, went from 473 MB after 10 rounds to 752 MB after 80 and was still rising.
+With the setting the same run stayed between 274 and 324 MB (peak 340 MB of 1,024) for 80 rounds, at
+the same query times. Longer runs than that were not measured, so watch the memory of the container if
+your feeds are large.</p>
+<p><strong>Credentials.</strong> <code>https://user:password@host/...</code> sends Basic credentials to that scheme, host and
+port only. A redirect to any other, including from <code>http</code> to <code>https</code> on the same host, is followed
+without them: configure the final URL. A redirect whose <code>Location</code> is empty or holds credentials, a
+backslash, control characters or a scheme other than <code>http</code> and <code>https</code> is an error.</p>
+<p><strong>Feed content.</strong> Only the events, time zones and properties that the tools use are read from a
+feed, and each value is checked and written again before the calendar library sees it:</p>
+<ul>
+<li>Of the parameters only the time zone (<code>TZID</code>) and <code>RANGE=THISANDFUTURE</code> are used. A date, a date and
+  time or a period is told by its form, whatever <code>VALUE</code> says; only <code>VALUE=DATE</code> cuts a date and time
+  to its date.</li>
+<li>A value that is not valid is left out, and the event stays. An event whose <code>DTSTART</code> or
+  <code>RECURRENCE-ID</code> is missing or not valid is left out as a whole.</li>
+<li>An address of an attendee or organizer with a line break in it is not valid. Line breaks around it
+  are removed.</li>
+<li>Second 60 is read as 59, also in the <code>UNTIL</code> of a rule.</li>
+<li>The name of a time zone has at most 255 letters, digits, spaces, punctuation marks and symbols, of
+  any script, but no quotation mark or <code>^</code>. A custom time zone with another name is ignored, and a
+  date and time that refers to it is not valid.</li>
+<li><code>DURATION</code> is at most 100 years, <code>SEQUENCE</code> has at most 9 digits.</li>
+<li><code>RECURRENCE-ID;RANGE=THISANDFUTURE</code> changes the occurrence it names and all that follow. With any
+  other <code>RANGE</code>, such as the deprecated <code>THISANDPRIOR</code>, only the one it names is changed, and the
+  warnings of a query say so.</li>
+<li>Names and roles of attendees and organizers are parameters, so only their addresses are shown.</li>
+</ul>
+<p>Values and events that are left out are counted in the warnings of a query; parameters, and properties
+that no tool uses, are not.</p>
+<p>Long texts are cut at 8,192 characters and end with <code>... [truncated]</code>; search does not see the rest. At most 500 attendees and categories per event are kept. No more than 100,000 characters of any
+one property are read.</p>
+<p><strong>Recurrence rules.</strong> A rule is accepted when its cost is bounded whatever its values:</p>
+<ul>
+<li><code>DAILY</code> to <code>YEARLY</code>, with lists no longer than is useful: one <code>BYSETPOS</code> value for <code>DAILY</code>, 7 for
+  <code>WEEKLY</code> and 31 otherwise, 100 <code>BYYEARDAY</code> values, 1,440 times of day. <code>BYWEEKNO</code> and <code>BYYEARDAY</code>
+  are for <code>YEARLY</code> rules only, as in RFC 5545.</li>
+<li><code>HOURLY</code>, <code>MINUTELY</code> and <code>SECONDLY</code> only without any <code>BYxxx</code> part.</li>
+<li>At most 10 rules and 2,000 <code>RDATE</code> and <code>EXDATE</code> values per event.</li>
+<li>In a custom time zone (<code>VTIMEZONE</code>), <code>YEARLY</code> rules only.</li>
+</ul>
+<p>An event with any other rule keeps its first occurrence and loses its recurrence. A custom time zone
+with any other rule is ignored, as if it were not defined: the times of its events are read as UTC
+unless the zone's name is a known one. Both are in the warnings of a query.</p>
+<p><strong>Queries.</strong> A range over <code>ICAL_MAX_QUERY_DAYS</code> is an error. Any other limit returns what fits, with
+<code>"truncated": true</code> and <code>warnings</code> naming the limit (<code>get_today_events</code> and <code>get_upcoming_events</code>
+return a list, so there the last item is that notice). Every tool that returns events or conflicts does
+the same when a feed it reads is not loaded, was not refreshed since its last failure, or had
+something left out when it was loaded, whether or not that concerns the question asked. Results come
+from the <a href="#cache-optional">cache</a>, if there is one, with the warnings they had when they were made.</p>
+<p>Fixed limits also apply to each feed and
+query: a recurrence rule that needs more than 500,000 steps from its start to the end of the range
+(about a year of a per-minute rule), or that has no occurrence within 400 years, is omitted; and
+reading events stops after 3 seconds of CPU time. Single events are read before recurring ones, so
+that limit cuts recurring events first. Conflict detection checks at most 10,000 overlapping pairs.</p>
+<p><code>ICAL_MAX_RESULT_CHARS</code> holds about 420 of the events described above, and fewer if their text is not
+ASCII: a character counts 6 bytes, an emoji 12. Calendars in other scripts lose the most, because
+there it is every letter. In samples of ordinary calendars a full result held 567 to 751 events in
+English, 595 with emoji in the titles, 477 in French, 370 in Japanese and 249 in Russian.</p>
+<p>Each feed has an equal share of the limit, and what small feeds leave goes to larger ones. Reading a
+feed stops at the first event that does not fit in its share, and recurring events are read last, so
+they are the ones left out. Ask for a shorter range, or for one feed. If your client accepts larger
+events than 1 MiB (below), raise <code>ICAL_MAX_RESULT_CHARS</code>. The conflict tools see only the events that
+fit.</p>
+<p>The response itself is two to three times as large, because MCP sends the result as
+text and as structured data. The MCP client for Python gives up on a server-sent event over 1 MiB
+(<code>Server-sent event exceeded the 1048576 byte limit</code>). Current clients get one when a call takes more
+than 15 seconds, which happens on a busy server; otherwise they get plain JSON without that limit.</p>
+<p>Every finished tool result is therefore measured as it would be sent in such an event. One over
+1,000,000 bytes is shortened, with <code>truncated</code> and a warning. Its lists are not complete then; totals,
+such as <code>total_conflicts</code>, include what was left out. The largest event in the tests, full
+results of each tool with the worst text, has 878,505 bytes. A higher <code>ICAL_MAX_RESULT_CHARS</code> raises
+this second limit too, to ten thirds of it, so raise it only for clients that accept more.</p>
+<p>An event that cannot be expanded or shown is left out and counted in the warnings; all others are
+returned.</p>
+<h2 id="http-mode">HTTP Mode<a class="headerlink" href="#http-mode" title="Permanent link">&para;</a></h2>
+<p>Used by <code>src/server_remote.py</code> (run as <code>python -m src.server_remote</code>) for remote access:</p>
+<ul>
+<li><code>MCP_API_KEY</code> – API key for path authentication; required unless <code>HOST</code> is a loopback address</li>
+<li><code>MD5_SALT</code> – Salt prepended to the key before SHA-256 hashing (optional, recommended; the name
+  is historical, no MD5 is involved)</li>
+<li><code>HOST</code> – Bind address (default: <code>0.0.0.0</code>; empty or whitespace-only counts as unset). Surrounding
+  whitespace, case and one pair of enclosing brackets are ignored (<code>[::1]</code>, <code>[localhost]</code>)</li>
+<li><code>PORT</code> – Listen port (default: <code>8080</code>)</li>
+</ul>
+<p>The HTTP MCP endpoint has the form:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>https://your-domain.com/app/&lt;MCP_API_KEY&gt;/&lt;API_KEY_HASH&gt;/mcp
+</span></code></pre></div>
+<p>where <code>API_KEY_HASH</code> is the hex SHA-256 of:</p>
+<ul>
+<li><code>MD5_SALT + MCP_API_KEY</code> when <code>MD5_SALT</code> is set, or</li>
+<li><code>MCP_API_KEY</code> alone when it is not.</li>
+</ul>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s'</span><span class="w"> </span><span class="s2">"</span><span class="nv">$MD5_SALT$MCP_API_KEY</span><span class="s2">"</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>shasum<span class="w"> </span>-a<span class="w"> </span><span class="m">256</span><span class="w">   </span><span class="c1"># first field is &lt;API_KEY_HASH&gt;</span>
+</span></code></pre></div>
+<p><code>python scripts/verify_auth.py --domain your-domain.com</code> with <code>MCP_API_KEY</code> and <code>MD5_SALT</code> in the environment (the <code>--api-key</code>/<code>--md5-salt</code> options work too, but arguments show up in <code>ps</code> and shell history); <code>scripts/get_mcp_url.sh your-domain.com</code> prints only the URL, which is the secret
+prints the same URL.</p>
+<p>Rules enforced at startup:</p>
+<ul>
+<li><strong>Key format:</strong> ASCII letters, digits, <code>-</code> and <code>_</code> only, with at least one letter or digit.
+  Anything else (non-ASCII letters or digits, a trailing newline, <code>+</code>, <code>/</code>, <code>=</code>) stops the server;
+  the error never repeats the key. Generate one with <code>openssl rand -hex 32</code>.</li>
+<li><strong>No key, loopback only:</strong> with <code>MCP_API_KEY</code> unset or empty the server is unauthenticated at
+  <code>/mcp</code> and starts only if <code>HOST</code> is <code>localhost</code>, in <code>127.0.0.0/8</code> or <code>::1</code> (no zone id, no
+  IPv4-mapped form); every request, <code>/app/health</code> and 404s included, then gets 421 if its
+  <code>Host</code> header is not <code>127.0.0.1</code>, <code>localhost</code>, <code>::1</code> or the bound address, and 403 if it
+  has an <code>Origin</code> that is neither loopback nor its own origin (DNS-rebinding protection). Any other <code>HOST</code>, including the default <code>0.0.0.0</code>, exits with status 1 and a
+  message saying to set <code>MCP_API_KEY</code> or <code>HOST=127.0.0.1</code>; so does a <code>HOST</code>/<code>PORT</code> that
+  cannot be bound on every address it resolves to.</li>
+</ul>
+<p>Only the <code>src.server_remote</code> entry point applies these key, hash and bind checks.
+<code>python -m src.server</code> is stdio only, whatever <code>FASTMCP_TRANSPORT</code> says. Serving
+<code>src.server:mcp</code> over HTTP any other way (for example
+<code>uvicorn --factory src.server:mcp.http_app</code>) is unauthenticated; do not deploy it.</p>
+<h2 id="cache-optional">Cache (Optional)<a class="headerlink" href="#cache-optional" title="Permanent link">&para;</a></h2>
+<ul>
+<li><code>DATABASE_URL</code> – PostgreSQL URL for the response cache</li>
+<li><code>CACHE_BACKEND</code> – <code>memory</code> for a process-local cache (local development)</li>
+</ul>
+<p>The cache is optional. <code>CACHE_BACKEND=memory</code> selects a process-local cache; otherwise a set
+<code>DATABASE_URL</code> selects PostgreSQL; with neither, every request parses the calendar feeds directly.</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>DATABASE_URL=postgresql://user:password@host:5432/calendar_mcp?sslmode=require&amp;application_name=calendar-mcp
+</span></code></pre></div>
+<p>The PostgreSQL backend:</p>
+<ul>
+<li>connects lazily on first use (startup never waits for the database);</li>
+<li>creates its table, <code>cache_entries</code> (an <code>UNLOGGED</code> table: a database crash may empty it), on first
+  connect. The database user needs <code>CREATE</code> on schema <code>public</code>; if it lacks it, the server logs a
+  warning naming the fix (<code>GRANT ALL ON SCHEMA public TO &lt;user&gt;</code>, run as <code>postgres</code>);</li>
+<li>never fails a request: after any database error it logs (at most once a minute per operation),
+  serves misses and reads the calendar feeds directly for 30 seconds, then retries.</li>
+</ul>
+<p><code>clear_cache</code> takes a glob: <code>*</code> matches any run of characters and <code>?</code> one character; character
+classes (<code>[abc]</code>) are not supported. <code>get_cache_info</code> reports the database host and name, never
+credentials.</p>
+<h3 id="cache-ttls">Cache TTLs<a class="headerlink" href="#cache-ttls" title="Permanent link">&para;</a></h3>
+<p>Override with <code>CACHE_TTL_&lt;NAME&gt;</code> (seconds):</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Default</th>
+<th>Data</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>CALENDAR_EVENTS</code></td>
+<td><code>900</code></td>
+<td>Event queries and search results (<code>ical:events:*</code>, <code>ical:search:*</code>)</td>
+</tr>
+<tr>
+<td><code>CALENDAR_INFO</code></td>
+<td><code>1800</code></td>
+<td>Calendar feed information (<code>ical:info:*</code>)</td>
+</tr>
+</tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-circle-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://zensical.org/" target="_blank" rel="noopener">
+      Zensical
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog" role="status" aria-atomic="true">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      
+      
+        
+        
+      <script id="__config" type="application/json">{"annotate":null,"base":"..","features":["navigation.sections","navigation.top","content.code.copy"],"redirect":null,"search":"../assets/javascripts/workers/search.c47bb847.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"default":"latest","provider":"mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.10ee5ab6.min.js"></script>
+      
+    
+  </body>
+</html>
